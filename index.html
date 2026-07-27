@@ -7,7 +7,7 @@
   <link rel="icon" href="favicon.ico?v=51" sizes="any" />
   <link rel="shortcut icon" href="favicon.ico?v=51" />
   <link rel="apple-touch-icon" href="favicon-192.png?v=51" />
-  <link rel="stylesheet" href="style.css?v=52" />
+  <link rel="stylesheet" href="style.css?v=54" />
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 </head>
 <body>
@@ -317,6 +317,46 @@
         </div>
       </section>
 
+
+      <section id="tabAdvanceReceipts" class="tab-panel hidden">
+        <div class="section-head">
+          <div>
+            <h2>Danh sách biên lai tạm ứng</h2>
+            <p>Admin quản lý toàn bộ biên lai tạm ứng đã chốt báo cáo và biên lai nhập bổ sung.</p>
+          </div>
+          <div class="actions">
+            <button id="btnAdvanceReceiptNew" class="btn">Thêm mới</button>
+            <button id="btnAdvanceReceiptSave" class="btn primary">Lưu / Cập nhật</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Thông tin biên lai tạm ứng</h3>
+          <input id="advanceReceiptOriginalKey" type="hidden" />
+          <div class="form-grid four">
+            <div><label>Số phiếu thu</label><input id="advanceReceiptNo" /></div>
+            <div><label>Ngày thu</label><input id="advanceReceiptDate" type="date" /></div>
+            <div><label>Họ tên bệnh nhân</label><input id="advanceReceiptPatient" /></div>
+            <div><label>Tuổi</label><input id="advanceReceiptAge" /></div>
+            <div><label>Giới tính</label><input id="advanceReceiptGender" /></div>
+            <div><label>Khoa/phòng</label><input id="advanceReceiptDepartment" /></div>
+            <div><label>Số tiền</label><input id="advanceReceiptAmount" class="money-input" /></div>
+            <div><label>Người thu</label><input id="advanceReceiptCollector" /></div>
+          </div>
+        </div>
+
+        <div class="card table-card">
+          <div class="table-head">
+            <h3>Toàn bộ biên lai tạm ứng đã chốt</h3>
+            <div class="actions inline-actions">
+              <input id="advanceReceiptSearch" placeholder="Tìm số phiếu, ngày thu, họ tên, khoa/phòng, người thu..." />
+              <button id="btnReloadAdvanceReceipts" class="btn small">Tải lại</button>
+            </div>
+          </div>
+          <div class="table-wrap"><table id="advanceReceiptsAdminTable"></table></div>
+        </div>
+      </section>
+
       <section id="tabUsers" class="tab-panel hidden">
         <div class="section-head">
           <div>
@@ -492,7 +532,7 @@
 
   <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-database-compat.js"></script>
-  <script src="firebase-config.js?v=52"></script>
-  <script src="script.js?v=52"></script>
+  <script src="firebase-config.js?v=54"></script>
+  <script src="script.js?v=54"></script>
 </body>
 </html>

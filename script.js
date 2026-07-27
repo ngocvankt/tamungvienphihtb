@@ -32,7 +32,7 @@ const FIREBASE_CORE_KEYS = [APP.users, APP.settings];
 const FIREBASE_TEST_KEYS = [APP.reports, APP.advances, APP.invoices, APP.lostCases, APP.refunds];
 const FIREBASE_CLEAR_MARKER_KEY = 'tuvp_last_clear_test_v1';
 const FIREBASE_BUSINESS_MARKER_KEY = '_businessDataAfterClearAt';
-const APP_VERSION = 'v52';
+const APP_VERSION = 'v54';
 
 let firebaseSyncReady = false;
 let firebaseSyncDisabled = false;
@@ -493,6 +493,7 @@ function buildTabs() {
     { id: 'tabReport', label: '1. Báo cáo nộp tiền', roles: ['admin', 'ketoan', 'thuquy', 'truongphong'] },
     { id: 'tabLost', label: '2. Xử lý mất phiếu', roles: ['admin', 'ketoan', 'thuquy', 'truongphong'] },
     { id: 'tabTreasurer', label: '3. Thủ quỹ', roles: ['admin', 'thuquy', 'truongphong'] },
+    { id: 'tabAdvanceReceipts', label: '4. Danh sách biên lai tạm ứng', roles: ['admin'] },
     { id: 'tabUsers', label: 'Quản lý tài khoản', roles: ['admin'] }
   ];
   const allowed = defs.filter(t => t.roles.includes(currentUser.role));
@@ -517,13 +518,14 @@ function refreshAll() {
   renderUsers();
   renderSettings();
   renderProblemReceipts();
+  renderAdvanceReceiptsAdminList();
   setDefaultDates();
   applyRoleControls();
 }
 
 function setDefaultDates() {
   const today = todayISO();
-  ['refundDate', 'cashbookFrom', 'cashbookTo', 'lostProcessDate'].forEach(id => {
+  ['refundDate', 'cashbookFrom', 'cashbookTo', 'lostProcessDate', 'advanceReceiptDate'].forEach(id => {
     const el = $(id);
     if (el && !el.value) el.value = today;
   });
@@ -2987,6 +2989,262 @@ function renderProblemReceipts() {
     </tr>`, 'Chưa rà soát hoặc không có phiếu thu có vấn đề.');
 }
 
+
+function closedReportStatusSet() {
+  return new Set(['finalized', 'submitted', 'confirmed', 'locked', 'completed']);
+}
+
+function recalcReportMoneyFields(report) {
+  const sumAdvance = (report.advanceRows || []).reduce((sum, row) => sum + Number(row.amount || 0), 0);
+  const sumInvoice = (report.invoiceRows || []).reduce((sum, row) => sum + Number(row.amount || 0), 0);
+  const cashFloat = Number(report.cashFloat || 0);
+  const refundAmount = Number(report.refundAmount || 0);
+  const remainPay = sumAdvance + sumInvoice + cashFloat - refundAmount;
+  return {
+    ...report,
+    sumAdvance,
+    sumInvoice,
+    totalCollection: sumAdvance + sumInvoice + cashFloat,
+    totalPayable: remainPay,
+    remainPay,
+    updatedAt: nowISO()
+  };
+}
+
+function buildAdvanceReceiptRowFromForm() {
+  const dateISO = $('advanceReceiptDate')?.value || '';
+  return {
+    id: $('advanceReceiptOriginalKey')?.value || uid('adv'),
+    key: '',
+    receiptNo: $('advanceReceiptNo')?.value.trim() || '',
+    dateISO,
+    date: dateISO ? formatPrintDate(dateISO) : '',
+    patientName: $('advanceReceiptPatient')?.value.trim() || '',
+    age: $('advanceReceiptAge')?.value.trim() || '',
+    gender: $('advanceReceiptGender')?.value.trim() || '',
+    department: $('advanceReceiptDepartment')?.value.trim() || '',
+    amount: parseMoney($('advanceReceiptAmount')?.value || 0),
+    collector: $('advanceReceiptCollector')?.value.trim() || '',
+    manualAdminEdit: true,
+    updatedBy: currentUser?.id || '',
+    updatedByName: currentUser?.fullName || '',
+    updatedAt: nowISO()
+  };
+}
+
+function normalizeAdvanceReceiptForStorage(row, extra = {}) {
+  const item = {
+    ...row,
+    ...extra,
+    dateISO: row.dateISO || parseDateToISO(row.date),
+    date: row.date || formatPrintDate(row.dateISO || parseDateToISO(row.date)),
+    amount: Number(row.amount || 0)
+  };
+  item.key = advanceKey(item);
+  if (!item.id) item.id = item.key || uid('adv');
+  return item;
+}
+
+function getAdvanceReceiptsAdminRows() {
+  if (currentUser?.role !== 'admin') return [];
+  const closedStatuses = closedReportStatusSet();
+  const map = new Map();
+  const reports = getReports();
+  const reportById = new Map(reports.map(r => [r.id, r]));
+
+  reports
+    .filter(report => closedStatuses.has(report.status))
+    .forEach(report => (report.advanceRows || []).forEach(row => {
+      const key = advanceKey(row);
+      if (!key) return;
+      map.set(key, normalizeAdvanceReceiptForStorage(row, {
+        key,
+        sourceReportId: report.id,
+        sourceReportCode: report.code || '',
+        sourceReportStatus: report.status || '',
+        ownerId: report.createdBy || '',
+        ownerName: report.createdByName || '',
+        sourceType: 'report'
+      }));
+    }));
+
+  getAdvances().forEach(row => {
+    const key = advanceKey(row);
+    if (!key) return;
+    const report = row.sourceReportId ? reportById.get(row.sourceReportId) : null;
+    const isClosed = report ? closedStatuses.has(report.status) : true;
+    if (!isClosed) return;
+    const existing = map.get(key) || {};
+    map.set(key, normalizeAdvanceReceiptForStorage({ ...existing, ...row }, {
+      key,
+      sourceReportCode: row.sourceReportCode || existing.sourceReportCode || report?.code || (row.manualAdminEdit ? 'Admin nhập/sửa' : ''),
+      sourceReportStatus: row.sourceReportStatus || existing.sourceReportStatus || report?.status || (row.manualAdminEdit ? 'admin' : ''),
+      ownerId: row.ownerId || existing.ownerId || report?.createdBy || '',
+      ownerName: row.ownerName || existing.ownerName || report?.createdByName || '',
+      sourceType: row.sourceType || existing.sourceType || (row.manualAdminEdit ? 'admin' : 'saved')
+    }));
+  });
+
+  const q = normalizeText($('advanceReceiptSearch')?.value || '');
+  return Array.from(map.values())
+    .filter(row => !q || normalizeText([
+      row.receiptNo, row.date, row.patientName, row.age, row.gender, row.department,
+      row.amount, row.collector, row.sourceReportCode, row.ownerName
+    ].join(' ')).includes(q))
+    .sort((a, b) => String(b.dateISO || '').localeCompare(String(a.dateISO || '')) || String(b.receiptNo || '').localeCompare(String(a.receiptNo || '')));
+}
+
+function clearAdvanceReceiptAdminForm() {
+  ['advanceReceiptOriginalKey', 'advanceReceiptNo', 'advanceReceiptDate', 'advanceReceiptPatient', 'advanceReceiptAge', 'advanceReceiptGender', 'advanceReceiptDepartment', 'advanceReceiptAmount', 'advanceReceiptCollector'].forEach(id => {
+    const el = $(id);
+    if (el) el.value = '';
+  });
+  if ($('advanceReceiptDate')) $('advanceReceiptDate').value = todayISO();
+}
+
+function renderAdvanceReceiptsAdminList() {
+  const table = $('advanceReceiptsAdminTable');
+  if (!table) return;
+  if (currentUser?.role !== 'admin') {
+    renderTable('advanceReceiptsAdminTable', ['Thông báo'], [], () => '', 'Chỉ tài khoản admin được xem danh sách này.');
+    return;
+  }
+  const closedIds = getClosedAdvanceReceiptIds({});
+  const rows = getAdvanceReceiptsAdminRows();
+  renderTable('advanceReceiptsAdminTable', ['Số phiếu thu', 'Ngày thu', 'Họ tên bệnh nhân', 'Tuổi', 'Giới tính', 'Khoa/phòng', 'Số tiền', 'Người thu', 'Nguồn', 'Tình trạng', 'Thao tác'], rows, row => {
+    const closed = closedIds.has(row.key) || closedIds.has(row.id);
+    const statusText = closed ? 'Đã kết thúc' : 'Còn hiệu lực';
+    return `
+      <tr>
+        <td>${escapeHtml(row.receiptNo)}</td>
+        <td>${escapeHtml(row.date || formatDisplayDate(row.dateISO))}</td>
+        <td>${escapeHtml(row.patientName)}</td>
+        <td>${escapeHtml(row.age)}</td>
+        <td>${escapeHtml(row.gender)}</td>
+        <td>${escapeHtml(row.department)}</td>
+        <td class="money">${formatMoney(row.amount)}</td>
+        <td>${escapeHtml(row.collector)}</td>
+        <td>${escapeHtml(row.sourceReportCode || row.ownerName || 'Admin nhập')}</td>
+        <td>${escapeHtml(statusText)}</td>
+        <td><div class="row-actions">
+          <button class="btn small" onclick="editAdvanceReceiptAdmin(${escapeHtml(JSON.stringify(row.key))})">Sửa</button>
+          <button class="btn small danger" onclick="deleteAdvanceReceiptAdmin(${escapeHtml(JSON.stringify(row.key))})">Xóa</button>
+        </div></td>
+      </tr>`;
+  }, 'Chưa có biên lai tạm ứng đã chốt.');
+  const total = rows.reduce((sum, row) => sum + Number(row.amount || 0), 0);
+  setTableFooter('advanceReceiptsAdminTable', `<tr><th colspan="6" style="text-align:right">Tổng cộng</th><th class="money">${formatMoney(total)}</th><th colspan="4">${rows.length} biên lai</th></tr>`);
+}
+
+function editAdvanceReceiptAdmin(key) {
+  if (currentUser?.role !== 'admin') return showToast('Chỉ admin được sửa biên lai tạm ứng.', 'error');
+  const item = getAdvanceReceiptsAdminRows().find(row => row.key === key || row.id === key);
+  if (!item) return showToast('Không tìm thấy biên lai tạm ứng.', 'error');
+  $('advanceReceiptOriginalKey').value = item.key;
+  $('advanceReceiptNo').value = item.receiptNo || '';
+  $('advanceReceiptDate').value = item.dateISO || parseDateToISO(item.date) || todayISO();
+  $('advanceReceiptPatient').value = item.patientName || '';
+  $('advanceReceiptAge').value = item.age || '';
+  $('advanceReceiptGender').value = item.gender || '';
+  $('advanceReceiptDepartment').value = item.department || '';
+  $('advanceReceiptAmount').value = item.amount ? formatMoney(item.amount) : '';
+  $('advanceReceiptCollector').value = item.collector || '';
+  document.getElementById('tabAdvanceReceipts')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function saveAdvanceReceiptAdmin() {
+  if (currentUser?.role !== 'admin') return showToast('Chỉ admin được thêm/sửa biên lai tạm ứng.', 'error');
+  const originalKey = $('advanceReceiptOriginalKey')?.value || '';
+  const row = buildAdvanceReceiptRowFromForm();
+  if (!row.receiptNo || !row.dateISO || !row.patientName || !row.amount) {
+    return showToast('Nhập đủ số phiếu thu, ngày thu, họ tên và số tiền.', 'error');
+  }
+  const newKey = advanceKey(row);
+  if (!newKey) return showToast('Không tạo được khóa biên lai. Kiểm tra số phiếu, họ tên, ngày thu.', 'error');
+
+  const existingRows = getAdvanceReceiptsAdminRows();
+  if (newKey !== originalKey && existingRows.some(item => item.key === newKey)) {
+    return showToast('Biên lai này đã tồn tại trên hệ thống.', 'error');
+  }
+
+  const normalized = normalizeAdvanceReceiptForStorage(row, {
+    key: newKey,
+    manualAdminEdit: true,
+    sourceReportCode: originalKey ? 'Admin cập nhật' : 'Admin thêm',
+    sourceReportStatus: 'admin',
+    ownerId: currentUser.id,
+    ownerName: currentUser.fullName,
+    sourceType: 'admin'
+  });
+
+  const advances = getAdvances();
+  const oldIndex = originalKey ? advances.findIndex(item => (item.key || advanceKey(item)) === originalKey) : -1;
+  const newIndex = advances.findIndex(item => (item.key || advanceKey(item)) === newKey);
+  if (oldIndex >= 0) advances.splice(oldIndex, 1);
+  if (newIndex >= 0 && newIndex !== oldIndex) advances.splice(newIndex, 1);
+  advances.push(normalized);
+  setAdvances(advances);
+
+  // Đồng bộ lại các báo cáo có chứa biên lai này để các báo cáo/in/thu hồi dùng cùng thông tin đã cập nhật.
+  const reports = getReports().map(report => {
+    let changed = false;
+    const advanceRows = (report.advanceRows || []).map(item => {
+      const k = advanceKey(item);
+      if (k === originalKey || k === newKey) {
+        changed = true;
+        return { ...item, ...normalized, id: item.id || normalized.id, sourceReportId: report.id, sourceReportCode: report.code || normalized.sourceReportCode };
+      }
+      return item;
+    });
+    return changed ? recalcReportMoneyFields({ ...report, advanceRows }) : report;
+  });
+  setReports(reports);
+
+  if ((currentReport.advanceRows || []).some(item => [originalKey, newKey].includes(advanceKey(item)))) {
+    currentReport.advanceRows = currentReport.advanceRows.map(item => [originalKey, newKey].includes(advanceKey(item)) ? { ...item, ...normalized, id: item.id || normalized.id } : item);
+    updateReportTotals();
+    renderReportTables();
+  }
+
+  clearAdvanceReceiptAdminForm();
+  renderAdvanceReceiptsAdminList();
+  renderMyReports();
+  renderTreasurerReports();
+  showToast(originalKey ? 'Đã cập nhật biên lai tạm ứng.' : 'Đã thêm biên lai tạm ứng.');
+}
+
+function deleteAdvanceReceiptAdmin(key) {
+  if (currentUser?.role !== 'admin') return showToast('Chỉ admin được xóa biên lai tạm ứng.', 'error');
+  const item = getAdvanceReceiptsAdminRows().find(row => row.key === key || row.id === key);
+  if (!item) return showToast('Không tìm thấy biên lai tạm ứng.', 'error');
+  const ok = confirm(`Xóa biên lai ${item.receiptNo} - ${item.patientName}?\nThao tác này cũng xóa dòng tương ứng trong báo cáo nguồn nếu có.`);
+  if (!ok) return;
+
+  setAdvances(getAdvances().filter(row => (row.key || advanceKey(row)) !== key));
+
+  const reports = getReports().map(report => {
+    const oldLen = (report.advanceRows || []).length;
+    const advanceRows = (report.advanceRows || []).filter(row => advanceKey(row) !== key);
+    return advanceRows.length !== oldLen ? recalcReportMoneyFields({ ...report, advanceRows }) : report;
+  });
+  setReports(reports);
+
+  if ((currentReport.advanceRows || []).some(row => advanceKey(row) === key)) {
+    currentReport.advanceRows = currentReport.advanceRows.filter(row => advanceKey(row) !== key);
+    updateReportTotals();
+    renderReportTables();
+  }
+
+  clearAdvanceReceiptAdminForm();
+  renderAdvanceReceiptsAdminList();
+  renderMyReports();
+  renderTreasurerReports();
+  showToast('Đã xóa biên lai tạm ứng.');
+}
+
+window.editAdvanceReceiptAdmin = editAdvanceReceiptAdmin;
+window.deleteAdvanceReceiptAdmin = deleteAdvanceReceiptAdmin;
+
 function renderUsers() {
   if (!$('usersTable')) return;
   const users = getUsers().sort((a, b) => String(a.username).localeCompare(String(b.username)));
@@ -3989,6 +4247,11 @@ function bindEvents() {
   $('btnPrintCashbook').addEventListener('click', () => { if (!cashbookRows.length) buildCashbook(); printHtml(makeCashbookHtml()); });
   $('btnExportCashbook').addEventListener('click', () => { if (!cashbookRows.length) buildCashbook(); exportCashbookCsv(); });
   if ($('btnListProblemReceipts')) $('btnListProblemReceipts').addEventListener('click', listProblemReceipts);
+
+  if ($('btnAdvanceReceiptNew')) $('btnAdvanceReceiptNew').addEventListener('click', clearAdvanceReceiptAdminForm);
+  if ($('btnAdvanceReceiptSave')) $('btnAdvanceReceiptSave').addEventListener('click', saveAdvanceReceiptAdmin);
+  if ($('btnReloadAdvanceReceipts')) $('btnReloadAdvanceReceipts').addEventListener('click', renderAdvanceReceiptsAdminList);
+  if ($('advanceReceiptSearch')) $('advanceReceiptSearch').addEventListener('input', renderAdvanceReceiptsAdminList);
 
   $('btnUserNew').addEventListener('click', clearUserForm);
   $('btnUserSave').addEventListener('click', saveUser);
