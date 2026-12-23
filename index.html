@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Quản lý tạm ứng viện phí</title>
+  <title>Quản lý tạm ứng viện phí · v57</title>
   <link rel="icon" href="favicon.ico?v=51" sizes="any" />
   <link rel="shortcut icon" href="favicon.ico?v=51" />
   <link rel="apple-touch-icon" href="favicon-192.png?v=51" />
-  <link rel="stylesheet" href="style.css?v=54" />
+  <link rel="stylesheet" href="style.css?v=57" />
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 </head>
 <body>
@@ -60,7 +60,7 @@
       <div class="sidebar-account">
         <div class="user-pill">
           <span id="currentUserText"></span>
-          <span id="currentRoleText"></span>
+          <span id="currentRoleText"></span><small>v57</small>
         </div>
         <button id="btnOpenChangePassword" class="btn small">Đổi mật khẩu</button>
         <button id="btnLogout" class="btn small danger">Đăng xuất</button>
@@ -322,13 +322,22 @@
         <div class="section-head">
           <div>
             <h2>Danh sách biên lai tạm ứng</h2>
-            <p>Admin quản lý toàn bộ biên lai tạm ứng đã chốt báo cáo và biên lai nhập bổ sung.</p>
+            <p>Tra cứu biên lai trong kho chung và các báo cáo theo tình trạng xử lý.</p>
           </div>
           <div class="actions">
             <button id="btnAdvanceReceiptNew" class="btn">Thêm mới</button>
             <button id="btnAdvanceReceiptSave" class="btn primary">Lưu / Cập nhật</button>
           </div>
         </div>
+
+        <details class="card legacy-review">
+          <summary>Đối chiếu biên lai trên máy cũ</summary>
+          <p>Chạy trên từng máy bằng trình duyệt và địa chỉ website đã dùng trước đây. Bản cũ được giữ nguyên. Các phiếu trùng số, đã lưu trữ hoặc có giao dịch liên quan cần kiểm tra riêng.</p>
+          <button type="button" id="btnReviewLegacy" class="btn">Đối chiếu với Firebase</button>
+          <p id="legacySummary" role="status"></p>
+          <div id="legacyRows"></div>
+          <button type="button" id="btnRecoverReceipts" class="btn primary" hidden>Bổ sung phiếu đã chọn</button>
+        </details>
 
         <div class="card">
           <h3>Thông tin biên lai tạm ứng</h3>
@@ -347,7 +356,7 @@
 
         <div class="card table-card">
           <div class="table-head">
-            <h3>Toàn bộ biên lai tạm ứng đã chốt</h3>
+            <h3>Toàn bộ biên lai tạm ứng</h3>
             <div class="actions inline-actions">
               <input id="advanceReceiptSearch" placeholder="Tìm số phiếu, ngày thu, họ tên, khoa/phòng, người thu..." />
               <button id="btnReloadAdvanceReceipts" class="btn small">Tải lại</button>
@@ -411,7 +420,22 @@
               <div><label>Logo hiện tại</label><img src="logo.png" class="setting-logo" /></div>
             </div>
             <button id="btnSaveSettings" class="btn primary">Lưu cấu hình</button>
-            <button id="btnClearTestData" class="btn danger">Xóa dữ liệu test</button>
+            <section class="backup-panel" aria-labelledby="backupHeading">
+              <h3 id="backupHeading">Sao lưu trước khi cập nhật</h3>
+              <p>Chờ tất cả các máy đồng bộ xong. Tệp JSON chứa dữ liệu bệnh nhân, ảnh hồ sơ và tài khoản. Hãy lưu ở nơi được bảo vệ.</p>
+              <div class="actions">
+                <button type="button" id="btnBackup" class="btn primary">Sao lưu dữ liệu</button>
+                <button type="button" id="btnVerifyBackup" class="btn">Kiểm tra tệp</button>
+                <input type="file" id="backupFile" accept=".json,application/json" hidden />
+              </div>
+              <p id="backupResult" role="status"></p>
+              <details>
+                <summary>Bản lưu trên máy từ phiên bản cũ</summary>
+                <p>Bản này chỉ chứa dữ liệu trình duyệt trước v57. Các giao dịch v57 được lưu trên Firebase.</p>
+                <button type="button" id="btnLocalBackup" class="btn">Tải dữ liệu trình duyệt</button>
+              </details>
+            </section>
+
           </div>
         </div>
 
@@ -527,12 +551,17 @@
     </div>
   </div>
 
+  <div id="syncStatus" role="status" class="toast sync-status" hidden>
+    <span id="syncMessage"></span>
+    <button type="button" id="retrySync" class="btn small" hidden>Thử lại</button>
+  </div>
   <div id="toast" class="toast hidden"></div>
   <div id="printArea" class="print-area"></div>
 
   <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-database-compat.js"></script>
   <script src="firebase-config.js?v=54"></script>
-  <script src="script.js?v=54"></script>
+  <script src="backup.js?v=57"></script>
+  <script src="script.js?v=57"></script>
 </body>
 </html>

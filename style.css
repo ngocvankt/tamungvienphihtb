@@ -1239,3 +1239,21 @@ input, select, textarea {
     grid-template-columns: 1fr;
   }
 }
+
+.toast.sync-status { bottom: auto; top: 12px; max-width: min(420px, 85vw); pointer-events: none; }
+
+#retrySync { pointer-events: auto; margin-left: 6px; }
+#retrySync[hidden], #syncStatus[hidden] { display: none; }
+.backup-panel { border-block: 1px solid #d6e5db; margin: 18px 0; padding: 16px 0; }
+.backup-panel p { line-height: 1.5; margin: 8px 0 12px; }
+.backup-panel summary { cursor: pointer; color: #195537; }
+.backup-panel .actions { flex-wrap: wrap; justify-content: flex-start; }
+#backupFile[hidden] { display: none; }
+#backupResult { overflow-wrap: anywhere; font-weight: 600; color: #175331; }
+#backupResult.error { color: #a51f1f; }
+
+.legacy-review summary { cursor: pointer; font-weight: 700; color: #195537; }
+#legacyRows { max-height: 320px; overflow: auto; margin: 10px 0; }
+#legacyRows label { display: block; padding: 7px; border-bottom: 1px solid #dae6df; }
+#legacyRows input { width: auto; }
+#btnRecoverReceipts[hidden] { display: none; }

@@ -28,22 +28,20 @@ const FIREBASE_SYNC_KEYS = [
   APP.settings
 ];
 
-const FIREBASE_CORE_KEYS = [APP.users, APP.settings];
 const FIREBASE_TEST_KEYS = [APP.reports, APP.advances, APP.invoices, APP.lostCases, APP.refunds];
-const FIREBASE_CLEAR_MARKER_KEY = 'tuvp_last_clear_test_v1';
 const FIREBASE_BUSINESS_MARKER_KEY = '_businessDataAfterClearAt';
-const APP_VERSION = 'v54';
+const APP_VERSION = 'v57';
 
-let firebaseSyncReady = false;
-let firebaseSyncDisabled = false;
 
 let currentUser = null;
+let resetBackup = null;
 let pendingChangeUser = null;
 let activeTab = null;
 let currentReport = emptyReport();
 let selectedReceipt = null;
 let currentLostCaseId = null;
 let lostImagesBase64 = [];
+let readingLostImages = false;
 let cashbookRows = [];
 let treasurerAdvanceIncomeRows = [];
 let treasurerRefundExpenseRows = [];
@@ -78,170 +76,312 @@ function emptyReport() {
   };
 }
 
+// v57 chỉ đọc localStorage của phiên bản cũ. Mỗi tab có ảnh chụp Firebase riêng.
+let snapshot = {};
+let connected = false;
+let transportOnline = false;
+let saving = false;
+let listening = false;
+let reportBase = null;
+let receiptBase = null;
+let lostBase = null;
+let userBase = null;
+let settingsBase;
+const conflictText = 'Dữ liệu đã thay đổi trên máy khác. Hãy đối chiếu và mở lại bản mới trước khi lưu.';
+const copy = value => JSON.parse(JSON.stringify(value));
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
 function loadJson(key, fallback) {
-  try { return JSON.parse(localStorage.getItem(key)) ?? fallback; }
-  catch { return fallback; }
+  return copy(snapshot[key] ?? fallback);
 }
 
-function firebaseAvailable() {
-  return !firebaseSyncDisabled && typeof window !== 'undefined' && !!window.firebaseDb;
+function firebaseRef() {
+  return window.firebaseDb.ref(FIREBASE_ROOT);
 }
 
-function sanitizeForFirebase(value) {
-  return JSON.parse(JSON.stringify(value ?? null));
+function recordKey(key, row) {
+  if (key === APP.advances) return advanceKey(row);
+  if (key === APP.invoices) return invoiceKey(row);
+  return row.id;
 }
 
-function firebaseRef(path = '') {
-  return window.firebaseDb.ref(path ? `${FIREBASE_ROOT}/${path}` : FIREBASE_ROOT);
+function indexed(key, rows) {
+  const map = new Map();
+  for (const row of rows || []) {
+    const id = recordKey(key, row);
+    if (!id || map.has(id)) throw new Error('Có bản ghi trùng hoặc thiếu mã. Hãy đối chiếu dữ liệu cũ trước khi lưu.');
+    map.set(id, row);
+  }
+  return map;
 }
 
-
-function clearLocalBusinessData() {
-  FIREBASE_TEST_KEYS.forEach(key => localStorage.removeItem(key));
-  // Dọn thêm các key cũ/nháp nếu các bản trước từng sinh ra. Giữ tài khoản/cấu hình/phiên đăng nhập.
-  Object.keys(localStorage).forEach(key => {
-    if (/^(tuvp_reports|tuvp_advances|tuvp_invoices|tuvp_lost_cases|tuvp_refunds|tuvp_problem|tuvp_cashbook|tuvp_receipt|tuvp_recovered)/.test(key)) {
-      localStorage.removeItem(key);
+function changesFor(values, base) {
+  const changes = [];
+  for (const [key, rows] of Object.entries(copy(values))) {
+    if (key === APP.settings) {
+      if (!same(base[key], rows)) changes.push({ key, before: base[key], after: rows });
+      continue;
     }
-  });
+    const before = indexed(key, base[key]);
+    const after = indexed(key, rows);
+    for (const id of new Set([...before.keys(), ...after.keys()])) {
+      if (!same(before.get(id), after.get(id))) {
+        changes.push({ key, id, before: before.get(id), after: after.get(id) });
+      }
+    }
+  }
+  return changes;
 }
 
-function getCorePayloadForFirebase(extra = {}) {
-  const payload = { ...extra };
-  FIREBASE_CORE_KEYS.forEach(key => {
-    const raw = localStorage.getItem(key);
-    if (raw !== null) {
-      try { payload[key] = JSON.parse(raw); }
-      catch { /* bỏ qua dữ liệu lỗi */ }
+function linkedReceipt(data, row) {
+  const key = advanceKey(row);
+  const matches = item => normalizeText(item.receiptNo) === normalizeText(row.receiptNo);
+  return (data[APP.reports] || []).some(r =>
+    (r.selectedRefundRowIds || []).some(id => id === key || id === row.id || id === row.key) ||
+    (r.selectedRefundRows || []).some(item => advanceKey(item) === key)) ||
+    (data[APP.lostCases] || []).some(item => item.receiptKey === key || matches(item)) ||
+    (data[APP.refunds] || []).some(matches);
+}
+
+function checkClosures(data, changes) {
+  const statuses = closedReportStatusSet();
+  const aliases = new Map();
+  for (const row of data[APP.advances] || []) if (row.id) aliases.set(row.id, advanceKey(row));
+  const used = new Map();
+  const added = new Set(changes.filter(c => c.after).map(c => c.key + '/' + c.id));
+  function claim(id, source) {
+    if (!id) return;
+    id = aliases.get(id) || id;
+    const other = used.get(id);
+    if (other && other !== source && (added.has(source) || added.has(other))) {
+      throw new Error('Biên lai đã được thu hồi hoặc đã xử lý mất phiếu ở hồ sơ khác.');
     }
-  });
-  return sanitizeForFirebase(payload);
+    if (!other) used.set(id, source);
+  }
+  for (const report of data[APP.reports] || []) {
+    if (!statuses.has(report.status)) continue;
+    const source = APP.reports + '/' + report.id;
+    for (const id of report.selectedRefundRowIds || []) claim(id, source);
+    for (const item of report.selectedRefundRows || []) claim(advanceKey(item), source);
+  }
+  for (const item of data[APP.lostCases] || []) {
+    if (!['confirmed', 'completed'].includes(item.status)) continue;
+    const source = APP.lostCases + '/' + item.id;
+    claim(item.receiptKey, source);
+    claim(advanceKey({ ...item, dateISO: item.receiptDateISO, date: item.receiptDate }), source);
+  }
+}
+
+// Firebase có thể gọi lại hàm này khi một máy khác vừa ghi. Không thay đổi dữ liệu đầu vào.
+function mergeChanges(remote, changes, base, archiveId, now) {
+  if (!remote || (remote._lastClearTestDataAt || 0) !== (base._lastClearTestDataAt || 0)) throw new Error(conflictText);
+  if (currentUser && !(remote[APP.users] || []).some(u => u.id === currentUser.id && u.isActive && u.role === currentUser.role)) {
+    throw new Error('Tài khoản hoặc quyền đã thay đổi. Hãy đăng nhập lại.');
+  }
+  const next = { ...remote };
+  const maps = new Map();
+  const removed = {};
+  for (const { key, id, before, after } of changes) {
+    if (key === APP.settings) {
+      if (!same(remote[key], before)) throw new Error(conflictText);
+      next[key] = after;
+      continue;
+    }
+    if (!maps.has(key)) maps.set(key, indexed(key, remote[key]));
+    const map = maps.get(key);
+    if (!same(map.get(id), before)) throw new Error(conflictText);
+    if (after) {
+      map.set(id, after);
+    } else {
+      map.delete(id);
+      (removed[key] ||= []).push(before);
+    }
+  }
+  for (const [key, map] of maps) next[key] = [...map.values()];
+  const reportReceipts = new Set();
+  const reportInvoices = new Set();
+  for (const report of next[APP.reports] || []) {
+    for (const row of report.advanceRows || []) reportReceipts.add(advanceKey(row));
+    for (const row of report.invoiceRows || []) reportInvoices.add(invoiceKey(row));
+  }
+  const stockBefore = new Set((base[APP.advances] || []).map(advanceKey));
+  const stockNow = new Map((next[APP.advances] || []).map(r => [advanceKey(r), r]));
+  const available = new Set(reportReceipts);
+  for (const row of next[APP.advances] || []) available.add(advanceKey(row));
+  for (const change of changes) {
+    const { key, before, after } = change;
+    if (key === APP.users && !before && (remote[APP.users] || []).some(u => normalizeText(u.username) === normalizeText(after.username))) {
+      throw new Error('Tên đăng nhập đã tồn tại trên máy khác.');
+    }
+    if (key === APP.lostCases && after && !before && !available.has(after.receiptKey)) throw new Error(conflictText);
+    if (key === APP.lostCases && !after && (remote[APP.reports] || []).some(r => r.selectedLostCaseIds?.includes(before.id))) {
+      throw new Error('Hồ sơ đã dùng trong báo cáo, không thể xóa.');
+    }
+    if (key === APP.advances && after?.recoveredV57 && !before) {
+      const check = compareLegacy({ [APP.advances]: [after] }, remote);
+      if (check.length !== 1 || check[0].issue) throw new Error(conflictText);
+    }
+    if (key === APP.advances && before) {
+      if (!after && reportReceipts.has(advanceKey(before))) throw new Error(conflictText);
+      if ((!after || after.amount !== before.amount) && linkedReceipt(remote, before)) {
+        throw new Error('Không thể xóa hoặc đổi số tiền của biên lai đã có giao dịch liên quan.');
+      }
+    }
+    if (key === APP.invoices && !after && reportInvoices.has(invoiceKey(before))) throw new Error(conflictText);
+    if (key === APP.reports && !after) {
+      if ((before.advanceRows || []).some(row => linkedReceipt(remote, row)) ||
+          before.selectedRefundRowIds?.length || before.selectedRefundRows?.length || before.selectedLostCaseIds?.length) {
+        throw new Error('Báo cáo có nghiệp vụ thu hồi, trả tạm ứng hoặc mất phiếu. Không thể xóa.');
+      }
+    }
+    if (key === APP.reports && after) {
+      if (!before || !same(before.advanceRows, after.advanceRows)) {
+        for (const row of after.advanceRows || []) {
+          const id = advanceKey(row);
+          const saved = stockNow.get(id);
+          if ((stockBefore.has(id) && !saved) || (saved && Number(saved.amount) !== Number(row.amount))) throw new Error(conflictText);
+        }
+      }
+      if (before) {
+        const retained = new Set((after.advanceRows || []).map(advanceKey));
+        const priorRows = (before.advanceRows || []).filter(row => !retained.has(advanceKey(row)));
+        if (priorRows.some(row => linkedReceipt(remote, row))) throw new Error('Biên lai đã có giao dịch liên quan. Không thể bỏ khỏi báo cáo.');
+        if (priorRows.length) (removed[APP.reports] ||= []).push(before);
+      }
+      for (const id of after.selectedLostCaseIds || []) {
+        if (!before?.selectedLostCaseIds?.includes(id) && !(next[APP.lostCases] || []).some(c => c.id === id && ['completed','confirmed'].includes(c.status))) throw new Error(conflictText);
+      }
+      for (const id of after.selectedRefundRowIds || []) {
+        if (!available.has(id) && !before?.selectedRefundRowIds?.includes(id)) throw new Error(conflictText);
+      }
+    }
+  }
+  if (Object.keys(removed).length) {
+    next._archiveV57 = { ...remote._archiveV57, [archiveId]: { removed, at: now } };
+  }
+  if (changes.some(c => FIREBASE_TEST_KEYS.includes(c.key))) {
+    checkClosures(next, changes);
+    next[FIREBASE_BUSINESS_MARKER_KEY] = Math.max(now, Number(remote._lastClearTestDataAt || 0) + 1);
+  }
+  return next;
+}
+
+function syncStatus() {
+  $('syncStatus').hidden = connected && !saving;
+  $('syncStatus').classList.toggle('error', !connected);
+  $('syncMessage').textContent = saving ? 'Đang chờ Firebase xác nhận. Giữ trang này mở.' :
+    'Chưa kết nối Firebase. Dữ liệu có thể chưa cập nhật. Hãy giữ trang này mở.';
+  $('retrySync').hidden = saving || connected;
+}
+
+function receive(data) {
+  if (!data || !Array.isArray(data[APP.users]) || !data[APP.users].length ||
+      FIREBASE_TEST_KEYS.some(key => data[key] != null && !Array.isArray(data[key]))) {
+    throw new Error('Firebase trống hoặc dữ liệu không đúng cấu trúc. Đã dừng ghi để bảo vệ bản cũ.');
+  }
+  snapshot = data;
+  if (!connected && transportOnline) { connected = true; syncStatus(); }
+}
+
+function refreshLists() {
+  if (!currentUser) return;
+  const user = readSession();
+  if (!user || user.role !== currentUser.role) {
+    clearSession();
+    currentUser = null;
+    showLogin();
+    return;
+  }
+  currentUser = user;
+  $('unitNameText').textContent = snapshot[APP.settings]?.unitName || '';
+  renderMyReports();
+  renderTreasurerReports();
+  renderLostCases();
+  renderTreasurerLostCases();
+  if (activeTab === 'tabAdvanceReceipts') renderAdvanceReceiptsAdminList();
+  if (currentUser.role === 'admin') renderUsers();
+  if (!$('receiptModal').classList.contains('hidden')) renderReceiptHistory();
+  if (!$('lostReceiptModal').classList.contains('hidden')) renderLostReceiptHistory();
+  if (activeTab === 'tabLost') searchReceipts();
+}
+
+function syncError(error) {
+  connected = false;
+  syncStatus();
+  showToast(error.message || 'Chưa đọc được Firebase.', 'error');
 }
 
 async function pullAllFromFirebase() {
-  if (!firebaseAvailable()) return false;
   try {
-    const snap = await firebaseRef().once('value');
-    const data = snap.val();
-
-    // Firebase là nguồn chính. Nếu Firebase chưa có nhánh dữ liệu hoặc vừa bị xóa,
-    // tuyệt đối không được để dữ liệu test cũ trong localStorage tự hồi sinh lên cloud.
-    if (!data || typeof data !== 'object') {
-      clearLocalBusinessData();
-      firebaseSyncReady = true;
-      return false;
-    }
-
-    const remoteClearAt = Number(data._lastClearTestDataAt || 0);
-    const localClearAt = Number(localStorage.getItem(FIREBASE_CLEAR_MARKER_KEY) || 0);
-    const businessAfterClearAt = Number(data[FIREBASE_BUSINESS_MARKER_KEY] || 0);
-    const hasFreshBusinessAfterClear = !remoteClearAt || businessAfterClearAt > remoteClearAt;
-
-    if (remoteClearAt && remoteClearAt >= localClearAt) {
-      clearLocalBusinessData();
-      localStorage.setItem(FIREBASE_CLEAR_MARKER_KEY, String(remoteClearAt));
-    }
-
-    const staleBusinessKeys = remoteClearAt && !hasFreshBusinessAfterClear;
-    const staleCleanupPayload = {};
-
-    FIREBASE_SYNC_KEYS.forEach(key => {
-      const isBusinessKey = FIREBASE_TEST_KEYS.includes(key);
-
-      if (isBusinessKey && staleBusinessKeys) {
-        // Nếu Firebase còn sót nhánh nghiệp vụ cũ sau khi đã xóa test thì tuyệt đối không import về local.
-        // Đồng thời đánh dấu xóa lại trên cloud để lần refresh sau không hồi sinh dữ liệu.
-        localStorage.removeItem(key);
-        if (Object.prototype.hasOwnProperty.call(data, key)) staleCleanupPayload[key] = null;
-        return;
-      }
-
-      if (Object.prototype.hasOwnProperty.call(data, key)) {
-        localStorage.setItem(key, JSON.stringify(data[key]));
-      } else if (isBusinessKey) {
-        // Nếu một nhánh dữ liệu nghiệp vụ đã bị xóa trên Firebase thì xóa luôn bản local.
-        localStorage.removeItem(key);
-      }
-      // Với users/settings: nếu cloud chưa có thì giữ local để có thể seed tài khoản/cấu hình.
-    });
-
-    if (Object.keys(staleCleanupPayload).length) {
-      firebaseRef().update(staleCleanupPayload).catch(err => console.warn('Không dọn được nhánh nghiệp vụ cũ:', err));
-    }
-
-    firebaseSyncReady = true;
+    if (!window.firebaseDb) throw new Error('Không tải được Firebase.');
+    const snap = await firebaseRef().get();
+    receive(snap.val());
+    refreshLists();
     return true;
-  } catch (err) {
-    firebaseSyncDisabled = true;
-    console.warn('Không đọc được dữ liệu Firebase, tạm dùng dữ liệu máy này:', err);
+  } catch (error) {
+    syncError(error);
     return false;
   }
 }
 
-async function pushAllToFirebase() {
-  if (!firebaseAvailable()) return false;
-  const payload = {};
-  let hasBusinessData = false;
-  FIREBASE_SYNC_KEYS.forEach(key => {
-    const raw = localStorage.getItem(key);
-    if (raw !== null) {
-      try {
-        const parsed = JSON.parse(raw);
-        payload[key] = parsed;
-        if (FIREBASE_TEST_KEYS.includes(key)) {
-          if (Array.isArray(parsed) ? parsed.length : parsed && Object.keys(parsed).length) hasBusinessData = true;
-        }
-      }
-      catch { /* bỏ qua dữ liệu lỗi */ }
-    }
+function startSync() {
+  if (listening) return;
+  listening = true;
+  window.firebaseDb.ref('.info/connected').on('value', snap => {
+    transportOnline = snap.val() === true;
+    connected = transportOnline;
+    syncStatus();
   });
-  if (hasBusinessData) payload[FIREBASE_BUSINESS_MARKER_KEY] = Date.now();
-  try {
-    await firebaseRef().update(sanitizeForFirebase(payload));
-    firebaseSyncReady = true;
-    return true;
-  } catch (err) {
-    console.warn('Không đẩy được dữ liệu lên Firebase:', err);
-    return false;
-  }
+  firebaseRef().on('value', snap => {
+    try {
+      receive(snap.val());
+      if (!saving) refreshLists();
+    } catch (error) { syncError(error); }
+  }, syncError);
 }
 
-async function pushCoreDataToFirebase() {
-  if (!firebaseAvailable()) return false;
-  const payload = {};
-  FIREBASE_CORE_KEYS.forEach(key => {
-    const raw = localStorage.getItem(key);
-    if (raw !== null) {
-      try { payload[key] = JSON.parse(raw); }
-      catch { /* bỏ qua dữ liệu lỗi */ }
+window.addEventListener('beforeunload', event => {
+  if (!saving) return;
+  event.preventDefault();
+  event.returnValue = '';
+});
+
+async function saveBatch(values, successMessage) {
+  if (saving || !connected) {
+    showToast(saving ? 'Đang lưu, vui lòng chờ.' : 'Chưa kết nối. Giữ nguyên màn hình và lưu lại khi có mạng.', 'warn');
+    return false;
+  }
+  const base = snapshot;
+  const now = Date.now();
+  const archiveId = uid('archive');
+  let reason;
+  saving = true;
+  syncStatus();
+  $('appView').inert = true;
+  try {
+    const changes = changesFor(values, base);
+    if (changes.length) {
+      const result = await firebaseRef().transaction(remote => {
+        try { return mergeChanges(remote, changes, base, archiveId, now); }
+        catch (error) { reason = error; return undefined; }
+      }, undefined, false);
+      if (!result.committed) throw reason || new Error(conflictText);
+      receive(result.snapshot.val());
     }
-  });
-  try {
-    await firebaseRef().update(sanitizeForFirebase(payload));
+    if (successMessage) showToast(successMessage);
     return true;
-  } catch (err) {
-    console.warn('Không đẩy được tài khoản/cấu hình lên Firebase:', err);
+  } catch (error) {
+    showToast(reason?.message || error.message || 'Không lưu được dữ liệu. Hãy thử lại.', 'error');
     return false;
+  } finally {
+    saving = false;
+    $('appView').inert = false;
+    syncStatus();
+    if (currentUser) setTimeout(refreshLists, 0);
   }
-}
-
-
-function saveJson(key, value) {
-  localStorage.setItem(key, JSON.stringify(value));
-
-  // Session chỉ lưu trong trình duyệt, không đồng bộ lên Firebase.
-  if (!FIREBASE_SYNC_KEYS.includes(key) || !firebaseAvailable()) return;
-
-  const updates = { [key]: sanitizeForFirebase(value) };
-  if (FIREBASE_TEST_KEYS.includes(key)) updates[FIREBASE_BUSINESS_MARKER_KEY] = Date.now();
-
-  firebaseRef()
-    .update(updates)
-    .catch(err => console.warn(`Không đồng bộ được ${key} lên Firebase:`, err));
 }
 
 window.firebasePullAllData = pullAllFromFirebase;
-window.firebasePushAllLocalData = pushAllToFirebase;
 
 function uid(prefix = 'id') {
   return `${prefix}_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
@@ -351,31 +491,6 @@ function statusBadge(status) {
   return `<span class="status ${escapeHtml(status)}">${escapeHtml(statusLabel(status))}</span>`;
 }
 
-function ensureDefaultData() {
-  const users = loadJson(APP.users, []);
-  if (!users.length) {
-    users.push({
-      id: uid('user'),
-      username: 'admin',
-      passwordHash: hashPassword('admin123'),
-      fullName: 'Quản trị hệ thống',
-      role: 'admin',
-      hisCollectorName: '',
-      isActive: true,
-      mustChangePassword: true,
-      createdAt: nowISO(),
-      updatedAt: nowISO(),
-      lastLoginAt: null
-    });
-    saveJson(APP.users, users);
-  }
-
-  const settings = loadJson(APP.settings, null);
-  if (!settings) {
-    saveJson(APP.settings, { unitName: 'Trung tâm Y tế khu vực Hàm Thuận Bắc' });
-  }
-}
-
 function setSession(user) {
   sessionStorage.setItem(APP.session, user.id);
 }
@@ -385,17 +500,15 @@ function clearSession() {
 }
 
 function getUsers() { return loadJson(APP.users, []); }
-function setUsers(users) { saveJson(APP.users, users); }
+function setUsers(users, message) { return saveBatch({ [APP.users]: users }, message); }
 function getReports() { return loadJson(APP.reports, []); }
-function setReports(items) { saveJson(APP.reports, items); }
+function setReports(items, message) { return saveBatch({ [APP.reports]: items }, message); }
 function getAdvances() { return loadJson(APP.advances, []); }
-function setAdvances(items) { saveJson(APP.advances, items); }
 function getInvoices() { return loadJson(APP.invoices, []); }
-function setInvoices(items) { saveJson(APP.invoices, items); }
 function getLostCases() { return loadJson(APP.lostCases, []); }
-function setLostCases(items) { saveJson(APP.lostCases, items); }
+function setLostCases(items, message) { return saveBatch({ [APP.lostCases]: items }, message); }
 function getRefunds() { return loadJson(APP.refunds, []); }
-function setRefunds(items) { saveJson(APP.refunds, items); }
+function setRefunds(items, message) { return saveBatch({ [APP.refunds]: items }, message); }
 
 function readSession() {
   const id = sessionStorage.getItem(APP.session);
@@ -404,6 +517,11 @@ function readSession() {
 }
 
 function showLogin() {
+  resetBackup?.();
+  $('legacyRows').innerHTML = '';
+  $('legacySummary').textContent = '';
+  $('btnRecoverReceipts').onclick = null;
+  $('btnRecoverReceipts').hidden = true;
   currentUser = null;
   $('loginView').classList.remove('hidden');
   $('appView').classList.add('hidden');
@@ -447,8 +565,7 @@ function login() {
   }
   if (!user.isActive) return showToast('Tài khoản đã bị khóa.', 'error');
 
-  user.lastLoginAt = nowISO();
-  setUsers(users);
+  // Đăng nhập chỉ đọc dữ liệu, tránh cập nhật cả danh sách tài khoản.
 
   if (user.mustChangePassword) return showForcePassword(user);
   setSession(user);
@@ -464,7 +581,7 @@ function validatePasswordChange(user, currentPw, newPw, confirmPw) {
   return '';
 }
 
-function changePasswordForUser(userId, currentPw, newPw, confirmPw, loginAfter = false) {
+async function changePasswordForUser(userId, currentPw, newPw, confirmPw, loginAfter = false) {
   const users = getUsers();
   const user = users.find(u => u.id === userId);
   const err = validatePasswordChange(user, currentPw, newPw, confirmPw);
@@ -473,7 +590,7 @@ function changePasswordForUser(userId, currentPw, newPw, confirmPw, loginAfter =
   user.passwordHash = hashPassword(newPw);
   user.mustChangePassword = false;
   user.updatedAt = nowISO();
-  setUsers(users);
+  if (!await setUsers(users)) return;
 
   if (loginAfter) {
     setSession(user);
@@ -505,6 +622,7 @@ function buildTabs() {
 
 function setActiveTab(tabId) {
   activeTab = tabId;
+  if (tabId === 'tabAdvanceReceipts') renderAdvanceReceiptsAdminList();
   $$('.tab-panel').forEach(panel => panel.classList.toggle('hidden', panel.id !== tabId));
   $$('.tab-btn').forEach(btn => btn.classList.toggle('active', btn.dataset.tab === tabId));
 }
@@ -518,7 +636,7 @@ function refreshAll() {
   renderUsers();
   renderSettings();
   renderProblemReceipts();
-  renderAdvanceReceiptsAdminList();
+  if (activeTab === 'tabAdvanceReceipts') renderAdvanceReceiptsAdminList();
   setDefaultDates();
   applyRoleControls();
 }
@@ -1075,7 +1193,10 @@ function getClosedAdvanceReceiptIds(options = {}) {
 
   getReports()
     .filter(report => closedStatuses.has(report.status) && (!exceptReportId || report.id !== exceptReportId))
-    .forEach(report => (report.selectedRefundRowIds || []).forEach(id => { if (id) ids.add(id); }));
+    .forEach(report => {
+      for (const id of report.selectedRefundRowIds || []) if (id) ids.add(id);
+      for (const row of report.selectedRefundRows || []) ids.add(advanceKey(row));
+    });
 
   getLostCases()
     .filter(item => ['confirmed', 'completed'].includes(item.status) && (!exceptLostCaseId || item.id !== exceptLostCaseId))
@@ -1090,6 +1211,7 @@ function getClosedAdvanceReceiptIds(options = {}) {
       if (fallbackKey) ids.add(fallbackKey);
     });
 
+  for (const row of snapshot[APP.advances] || []) if (ids.has(row.id)) ids.add(advanceKey(row));
   return ids;
 }
 
@@ -1135,16 +1257,7 @@ function getReceiptHistoryRows(options = {}) {
 
   (currentReport.advanceRows || []).forEach(item => pushReceipt(item, 9, 'current'));
 
-  getAdvances().forEach(item => {
-    pushReceipt(item, 8, item.updatedAt || item.createdAt || item.sourceReportId || 'saved');
-  });
-
-  getReports().forEach(report => {
-    (report.advanceRows || []).forEach(item => {
-      const rank = report.status === 'confirmed' ? 7 : report.status === 'submitted' ? 6 : 5;
-      pushReceipt(item, rank, report.submittedAt || report.createdAt || report.updatedAt || 'report');
-    });
-  });
+  receiptRegistry().forEach(item => pushReceipt(item, 8, item.updatedAt || item.createdAt || item.sourceReportId || 'saved'));
 
   return Array.from(map.values()).sort((a, b) => String(b.sortKey).localeCompare(String(a.sortKey)));
 }
@@ -1583,7 +1696,7 @@ function buildReportObject(status = 'draft') {
   };
 }
 
-function saveCurrentReport(status = 'draft') {
+async function saveCurrentReport(status = 'draft') {
   if (!['admin', 'ketoan'].includes(currentUser.role)) { showToast('Tài khoản này không có quyền lập báo cáo.', 'error'); return false; }
   const report = buildReportObject(status);
   const hasSelectedRefundRows = !!((report.selectedRefundRowIds || []).length || (report.selectedRefundRows || []).length);
@@ -1597,12 +1710,11 @@ function saveCurrentReport(status = 'draft') {
     if (currentUser.role === 'ketoan' && reports[idx].createdBy !== currentUser.id) { showToast('Kế toán viên chỉ được sửa báo cáo do chính tài khoản mình lập.', 'error'); return false; }
   }
   if (idx >= 0) reports[idx] = report; else reports.push(report);
-  setReports(reports);
+  if (!await saveReportData(report, reports, status === 'submitted' ? 'Đã gửi báo cáo cho thủ quỹ.' : 'Đã lưu báo cáo.')) return;
   currentReport = report;
-  syncReportSourceData(report);
+  reportBase = getReports().find(r => r.id === report.id);
   renderMyReports();
   renderTreasurerReports();
-  showToast(status === 'submitted' ? 'Đã gửi báo cáo cho thủ quỹ.' : (status === 'finalized' ? 'Đã chốt báo cáo và lưu phiếu thu tạm ứng vào hệ thống.' : 'Đã lưu báo cáo.'));
   return true;
 }
 
@@ -1638,7 +1750,7 @@ function ensureCurrentReportRefundSnapshot() {
   }
 }
 
-function finalizeCurrentReport() {
+async function finalizeCurrentReport() {
   if (!['admin', 'ketoan'].includes(currentUser.role)) {
     showToast('Tài khoản này không có quyền chốt báo cáo.', 'error');
     return;
@@ -1679,9 +1791,9 @@ function finalizeCurrentReport() {
   if (existingIndex >= 0) reports[existingIndex] = finalizedReport;
   else reports.push(finalizedReport);
 
-  setReports(reports);
+  if (!await saveReportData(finalizedReport, reports, 'Đã chốt báo cáo và lưu phiếu thu tạm ứng vào hệ thống.')) return;
   currentReport = finalizedReport;
-  syncReportSourceData(finalizedReport);
+  reportBase = getReports().find(r => r.id === finalizedReport.id);
   reportInputEnabled = false;
   renderReportTables();
   renderMyReports();
@@ -1689,7 +1801,6 @@ function finalizeCurrentReport() {
   renderSelectedRecoveredRows();
   updateReportTotals();
   applyRoleControls();
-  showToast('Đã chốt báo cáo và lưu phiếu thu tạm ứng vào hệ thống.');
 }
 
 function reportHasWorkingData(report = currentReport) {
@@ -1727,24 +1838,54 @@ function startNewReport() {
   openBuildReportPeriodModal();
 }
 
-function syncReportSourceData(report) {
-  let advances = getAdvances();
-  report.advanceRows.forEach(row => {
-    const key = advanceKey(row);
-    const item = { ...row, key, sourceReportId: report.id, ownerId: report.createdBy, ownerName: report.createdByName };
-    const idx = advances.findIndex(x => x.key === key);
-    if (idx >= 0) advances[idx] = { ...advances[idx], ...item }; else advances.push(item);
+function mergeSourceRows(stock, rows, makeKey, report) {
+  const positions = new Map();
+  stock.forEach((item, index) => {
+    const key = makeKey(item);
+    if (!positions.has(key)) positions.set(key, index);
   });
-  setAdvances(advances);
+  for (const row of rows) {
+    const key = makeKey(row);
+    const item = { ...row, key, sourceReportId: report.id, ownerId: report.createdBy, ownerName: report.createdByName };
+    const index = positions.get(key);
+    if (index === undefined) {
+      positions.set(key, stock.length);
+      stock.push(item);
+    } else {
+      const previous = stock[index];
+      if (previous.sourceReportId === report.id && !previous.manualAdminEdit && !previous.recoveredV57) {
+        stock[index] = { ...previous, ...item };
+      }
+    }
+  }
+  return stock;
+}
 
-  let invoices = getInvoices();
-  report.invoiceRows.forEach(row => {
-    const key = `${normalizeText(row.invoiceNo)}|${normalizeText(row.patientName)}|${row.paymentDateISO || row.paymentDate}`;
-    const item = { ...row, key, sourceReportId: report.id, ownerId: report.createdBy, ownerName: report.createdByName };
-    const idx = invoices.findIndex(x => x.key === key);
-    if (idx >= 0) invoices[idx] = { ...invoices[idx], ...item }; else invoices.push(item);
-  });
-  setInvoices(invoices);
+function saveReportData(report, reports, message) {
+  if (currentReport.id && !same(reportBase, getReports().find(r => r.id === currentReport.id))) {
+    showToast(conflictText, 'error');
+    return false;
+  }
+  const values = { [APP.reports]: reports };
+  if (report.advanceRows.length) {
+    const registry = receiptRegistry();
+    const seen = new Set();
+    for (const row of report.advanceRows) {
+      const key = advanceKey(row);
+      const existing = registry.get(key);
+      if (seen.has(key) || (existing && Number(existing.amount) !== Number(row.amount) &&
+          (existing.sourceReportId !== report.id || existing.manualAdminEdit || existing.recoveredV57))) {
+        showToast('Biên lai ' + row.receiptNo + ' trùng hoặc khác số tiền trong kho. Hãy đối chiếu trước khi lưu.', 'error');
+        return false;
+      }
+      seen.add(key);
+    }
+    values[APP.advances] = mergeSourceRows(getAdvances(), report.advanceRows, advanceKey, report);
+  }
+  if (report.invoiceRows.length) {
+    values[APP.invoices] = mergeSourceRows(getInvoices(), report.invoiceRows, invoiceKey, report);
+  }
+  return saveBatch(values, message);
 }
 
 function advanceKey(row) {
@@ -1844,11 +1985,6 @@ function scopeReportForCurrentUser(report) {
   const assigned = currentHisNameKey();
   const advanceRows = (report.advanceRows || []).filter(row => normalizeText(row.collector) === assigned);
   const invoiceRows = (report.invoiceRows || []).filter(row => normalizeText(row.issuer) === assigned);
-  const allowedReceiptKeys = new Set(advanceRows.map(row => {
-    const rid = row.id ? String(row.id) : '';
-    const key = advanceKey(row);
-    return `${normalizeText(row.receiptNo)}|${normalizeText(row.patientName)}|${row.dateISO || row.date}|${rid}|${key}`;
-  }));
   // Biên lai thu hồi tạm ứng do người dùng đã tích chọn phải được giữ nguyên,
   // không lọc theo người thu/tài khoản vì người xử lý có thể thu hồi phiếu của người khác.
   const selectedRefundRowIds = report.selectedRefundRowIds || [];
@@ -1856,8 +1992,9 @@ function scopeReportForCurrentUser(report) {
   const sumInvoice = invoiceRows.reduce((s, r) => s + Number(r.amount || 0), 0);
   const refundAmount = amountFromSelectedRefundRows(selectedRefundRowIds, '', '', report.reportDateISO || (report.createdAt || '').slice(0, 10));
   const scopedRefundAmount = refundAmount === null ? Number(report.refundAmount || 0) : refundAmount;
+  const lostCases = report.selectedLostCaseIds?.length ? getLostCases() : [];
   const selectedLostCaseIds = (report.selectedLostCaseIds || []).filter(id => {
-    const item = getLostCases().find(c => c.id === id);
+    const item = lostCases.find(c => c.id === id);
     return !item || item.createdBy === currentUser.id || normalizeText(item.createdByName) === normalizeText(currentUser.fullName);
   });
   const selectedLostAmount = amountFromSelectedLostCases(selectedLostCaseIds, '', '');
@@ -1884,8 +2021,8 @@ function scopeReportForCurrentUser(report) {
   };
 }
 
-function renderMyReports() {
-  const reports = getReports().filter(canViewReport).sort((a, b) => String(b.reportDateISO || b.createdAt).localeCompare(String(a.reportDateISO || a.createdAt)));
+function renderMyReports(source = getReports()) {
+  const reports = source.filter(canViewReport).sort((a, b) => String(b.reportDateISO || b.createdAt).localeCompare(String(a.reportDateISO || a.createdAt)));
   renderTable('myReportsTable', ['Mã báo cáo', 'Người lập', 'Ngày báo cáo', 'Còn lại phải nộp', 'Trạng thái', 'Thao tác'], reports, r => {
     const viewReport = scopeReportForCurrentUser(r);
     const canEdit = canEditReport(r);
@@ -1910,7 +2047,7 @@ function renderMyReports() {
   });
 }
 
-function updateReportDate(id, value) {
+async function updateReportDate(id, value) {
   if (!value) return;
   const reports = getReports();
   const item = reports.find(r => r.id === id);
@@ -1920,14 +2057,16 @@ function updateReportDate(id, value) {
   item.reportDateISO = value;
   item.reportDate = formatPrintDate(value);
   item.updatedAt = nowISO();
+  if (currentReport.id === id && !same(reportBase, getReports().find(r => r.id === id))) return showToast(conflictText, 'error');
+  if (!await setReports(reports, 'Đã cập nhật ngày báo cáo.')) return;
   if (currentReport.id === id) {
+    reportBase = getReports().find(r => r.id === id);
     currentReport.reportDateISO = value;
     currentReport.reportDate = formatPrintDate(value);
   }
-  setReports(reports);
+
   renderMyReports();
   updateReportTotals();
-  showToast('Đã cập nhật ngày báo cáo.');
 }
 
 window.updateReportDate = updateReportDate;
@@ -1936,6 +2075,7 @@ function loadReport(id) {
   const report = getReports().find(r => r.id === id);
   if (!report || !canViewReport(report)) return showToast('Không tìm thấy báo cáo.', 'error');
   const scopedReport = scopeReportForCurrentUser(report);
+  reportBase = copy(report);
   currentReport = JSON.parse(JSON.stringify(scopedReport));
   currentReport.advanceRows = Array.isArray(currentReport.advanceRows) ? currentReport.advanceRows : [];
   currentReport.invoiceRows = Array.isArray(currentReport.invoiceRows) ? currentReport.invoiceRows : [];
@@ -1965,6 +2105,7 @@ function editReport(id) {
 
   // Mở đúng báo cáo gốc để sửa/upload lại, giữ nguyên mã báo cáo và ngày báo cáo.
   // Chuyển trạng thái làm việc về nháp để bắt người dùng chốt lại sau khi sửa.
+  reportBase = copy(report);
   currentReport = JSON.parse(JSON.stringify(report));
   currentReport.advanceRows = Array.isArray(currentReport.advanceRows) ? currentReport.advanceRows : [];
   currentReport.invoiceRows = Array.isArray(currentReport.invoiceRows) ? currentReport.invoiceRows : [];
@@ -1992,26 +2133,49 @@ function editReport(id) {
 
 window.editReport = editReport;
 
-function deleteReport(id) {
+function removeReportSources(report, remaining, data) {
+  const values = { [APP.reports]: remaining };
+  for (const [branch, field, keyOf] of [[APP.advances, 'advanceRows', advanceKey], [APP.invoices, 'invoiceRows', invoiceKey]]) {
+    const keys = new Set((report[field] || []).map(keyOf));
+    const shared = new Map();
+    for (const other of remaining) {
+      for (const row of other[field] || []) shared.set(keyOf(row), other);
+    }
+    const rows = [];
+    for (const item of data[branch] || []) {
+      const key = keyOf(item);
+      if (item.sourceReportId !== report.id || !keys.has(key) || item.manualAdminEdit || item.recoveredV57) {
+        rows.push(item);
+        continue;
+      }
+      const other = shared.get(key);
+      if (other) rows.push({ ...item, sourceReportId: other.id, sourceReportCode: other.code || '',
+        sourceReportStatus: other.status, ownerId: other.createdBy, ownerName: other.createdByName });
+    }
+    values[branch] = rows;
+  }
+  return values;
+}
+
+async function deleteReport(id) {
   const reports = getReports();
   const idx = reports.findIndex(r => r.id === id);
   if (idx < 0) return showToast('Không tìm thấy báo cáo.', 'error');
   const report = reports[idx];
   if (!canViewReport(report)) return showToast('Không có quyền xem báo cáo này.', 'error');
   if (!canDeleteReport(report)) return showToast('Tài khoản này không có quyền xóa báo cáo này hoặc báo cáo đã gửi/xác nhận.', 'error');
-  if (!confirm(`Xóa báo cáo ${report.code}?`)) return;
+  if (!confirm('Xóa báo cáo ' + report.code + ' và chuyển các biên lai, hóa đơn riêng của báo cáo vào kho lưu trữ? Các dòng dùng chung được giữ lại.')) return;
   reports.splice(idx, 1);
-  setReports(reports);
+  if (!await saveBatch(removeReportSources(report, reports, snapshot), 'Đã chuyển báo cáo và dữ liệu riêng vào kho lưu trữ.')) return;
   if (currentReport.id === id) resetReport(true);
   renderMyReports();
   renderTreasurerReports();
-  showToast('Đã xóa báo cáo.');
 }
 
 window.deleteReport = deleteReport;
 
-function renderTreasurerReports() {
-  const reports = getReports()
+function renderTreasurerReports(source = getReports()) {
+  const reports = source
     .filter(r => ['submitted', 'confirmed', 'rejected'].includes(r.status))
     .sort((a, b) => String(b.submittedAt || b.createdAt).localeCompare(String(a.submittedAt || a.createdAt)));
   renderTable('treasurerReportsTable', ['Mã báo cáo', 'Người lập', 'Còn lại phải nộp', 'Trạng thái', 'Thao tác'], reports, r => {
@@ -2029,7 +2193,7 @@ function renderTreasurerReports() {
   });
 }
 
-function confirmReport(id) {
+async function confirmReport(id) {
   const reports = getReports();
   const r = reports.find(x => x.id === id);
   if (!r) return;
@@ -2038,12 +2202,11 @@ function confirmReport(id) {
   r.treasurerName = currentUser.fullName;
   r.confirmedAt = nowISO();
   r.updatedAt = nowISO();
-  setReports(reports);
+  if (!await setReports(reports, 'Đã xác nhận báo cáo.')) return;
   refreshAll();
-  showToast('Đã xác nhận báo cáo.');
 }
 
-function rejectReport(id) {
+async function rejectReport(id) {
   const note = prompt('Nhập lý do trả lại báo cáo:') || '';
   const reports = getReports();
   const r = reports.find(x => x.id === id);
@@ -2053,9 +2216,8 @@ function rejectReport(id) {
   r.treasurerName = currentUser.fullName;
   r.treasurerNote = note;
   r.updatedAt = nowISO();
-  setReports(reports);
+  if (!await setReports(reports, 'Đã trả lại báo cáo.')) return;
   refreshAll();
-  showToast('Đã trả lại báo cáo.');
 }
 
 window.confirmReport = confirmReport;
@@ -2079,19 +2241,20 @@ function renderLostImagePreview() {
 function searchReceipts() {
   const q = normalizeText($('lostSearchInput').value);
   const closedIds = getClosedAdvanceReceiptIds({ exceptLostCaseId: currentLostCaseId || '' });
-  const advances = getAdvances()
+  const advances = [...receiptRegistry().values()]
     .filter(r => !closedIds.has(r.key || advanceKey(r)))
     .filter(r => !q || normalizeText(Object.values(r).join(' ')).includes(q));
-  renderTable('lostSearchTable', ['Ngày thu', 'Phiếu thu', 'Họ tên', 'Số tiền', 'Khoa/phòng', 'Chọn'], advances.slice(0, 100), r => `
+  renderTable('lostSearchTable', ['Ngày thu', 'Phiếu thu', 'Họ tên', 'Số tiền', 'Khoa/phòng', 'Chọn'], advances, r => `
     <tr>
       <td>${escapeHtml(r.date)}</td><td>${escapeHtml(r.receiptNo)}</td><td>${escapeHtml(r.patientName)}</td>
       <td class="money">${formatMoney(r.amount)}</td><td>${escapeHtml(r.department)}</td>
-      <td><button class="btn small primary" onclick="selectReceiptForLost('${r.key}')">Chọn</button></td>
+      <td><button class="btn small primary" onclick="selectReceiptForLost(${escapeHtml(JSON.stringify(r.key))})">Chọn</button></td>
     </tr>`, 'Không có biên lai phù hợp hoặc biên lai đã kết thúc vòng đời.');
 }
 
 function selectReceiptForLost(key) {
-  selectedReceipt = getAdvances().find(r => r.key === key) || null;
+  selectedReceipt = receiptRegistry().get(key) || null;
+  lostBase = null;
   currentLostCaseId = null;
   lostImagesBase64 = [];
   $('lostImages').value = '';
@@ -2121,8 +2284,7 @@ window.selectReceiptForLost = selectReceiptForLost;
 async function saveLostCase(status = 'completed') {
   if (!selectedReceipt) return showToast('Chưa chọn phiếu tạm ứng.', 'error');
   if (!['admin', 'ketoan'].includes(currentUser.role)) return showToast('Tài khoản này không có quyền lập hồ sơ mất phiếu.', 'error');
-  const newImages = await readLostImages();
-  if (newImages.length) lostImagesBase64 = lostImagesBase64.concat(newImages);
+  if (readingLostImages) return showToast('Đang đọc ảnh, vui lòng chờ.', 'warn');
   if (!lostImagesBase64.length) {
     showToast('Cần upload hình ảnh hồ sơ trước khi hoàn thành xử lý mất phiếu.', 'error');
     return;
@@ -2159,6 +2321,7 @@ async function saveLostCase(status = 'completed') {
 
   const cases = getLostCases();
   const idx = cases.findIndex(x => x.id === item.id);
+  if (currentLostCaseId && !same(lostBase, cases[idx])) return showToast(conflictText, 'error');
   if (idx >= 0) {
     item.code = cases[idx].code;
     item.createdAt = cases[idx].createdAt;
@@ -2175,12 +2338,14 @@ async function saveLostCase(status = 'completed') {
     cases.push(item);
   }
 
-  setLostCases(cases);
+  if (!await saveBatch({ [APP.lostCases]: cases }, status === 'completed'
+    ? 'Đã hoàn thành xử lý mất phiếu. Khoản này sẽ được tính vào tạm ứng thu hồi và báo cáo thu chi.'
+    : 'Đã lưu hồ sơ mất phiếu.')) return;
   currentLostCaseId = item.id;
+  lostBase = getLostCases().find(c => c.id === item.id);
   if (status === 'completed') mergeCompletedLostCaseToCurrentReport(item);
   renderLostCases();
   renderTreasurerLostCases();
-  showToast(status === 'completed' ? 'Đã hoàn thành xử lý mất phiếu. Khoản này sẽ được tính vào tạm ứng thu hồi và báo cáo thu chi.' : 'Đã lưu hồ sơ mất phiếu.');
 }
 
 function mergeCompletedLostCaseToCurrentReport(item) {
@@ -2224,7 +2389,8 @@ function renderLostCases() {
 function loadLostCase(id) {
   const item = getLostCases().find(x => x.id === id);
   if (!item || !canViewLostCase(item)) return showToast('Không tìm thấy hồ sơ.', 'error');
-  selectedReceipt = getAdvances().find(a => a.key === item.receiptKey) || {
+  lostBase = copy(item);
+  selectedReceipt = receiptRegistry().get(item.receiptKey) || {
     key: item.receiptKey,
     receiptNo: item.receiptNo,
     date: item.receiptDate,
@@ -2249,7 +2415,7 @@ function loadLostCase(id) {
 
 window.loadLostCase = loadLostCase;
 
-function deleteLostCase(id) {
+async function deleteLostCase(id) {
   const cases = getLostCases();
   const idx = cases.findIndex(c => c.id === id);
   if (idx < 0) return showToast('Không tìm thấy hồ sơ.', 'error');
@@ -2260,7 +2426,7 @@ function deleteLostCase(id) {
   if (['confirmed', 'completed'].includes(item.status)) return showToast('Hồ sơ đã xác nhận, không thể xóa.', 'error');
   if (!confirm(`Xóa hồ sơ ${item.code}?`)) return;
   cases.splice(idx, 1);
-  setLostCases(cases);
+  if (!await setLostCases(cases, 'Đã xóa hồ sơ mất phiếu.')) return;
   if (currentLostCaseId === id) {
     currentLostCaseId = null;
     selectedReceipt = null;
@@ -2276,7 +2442,6 @@ function deleteLostCase(id) {
   }
   renderLostCases();
   renderTreasurerLostCases();
-  showToast('Đã xóa hồ sơ mất phiếu.');
 }
 
 window.deleteLostCase = deleteLostCase;
@@ -2298,7 +2463,7 @@ function renderTreasurerLostCases() {
   });
 }
 
-function confirmLostCase(id) {
+async function confirmLostCase(id) {
   const cases = getLostCases();
   const item = cases.find(x => x.id === id);
   if (!item) return;
@@ -2307,12 +2472,11 @@ function confirmLostCase(id) {
   item.treasurerName = currentUser.fullName;
   item.confirmedAt = nowISO();
   item.updatedAt = nowISO();
-  setLostCases(cases);
+  if (!await setLostCases(cases, 'Đã xác nhận hồ sơ mất phiếu.')) return;
   refreshAll();
-  showToast('Đã xác nhận hồ sơ mất phiếu.');
 }
 
-function rejectLostCase(id) {
+async function rejectLostCase(id) {
   const note = prompt('Nhập lý do trả lại hồ sơ mất phiếu:') || '';
   const cases = getLostCases();
   const item = cases.find(x => x.id === id);
@@ -2322,15 +2486,14 @@ function rejectLostCase(id) {
   item.treasurerName = currentUser.fullName;
   item.treasurerNote = note;
   item.updatedAt = nowISO();
-  setLostCases(cases);
+  if (!await setLostCases(cases, 'Đã trả lại hồ sơ mất phiếu.')) return;
   refreshAll();
-  showToast('Đã trả lại hồ sơ mất phiếu.');
 }
 
 window.confirmLostCase = confirmLostCase;
 window.rejectLostCase = rejectLostCase;
 
-function addRefund() {
+async function addRefund() {
   if (!['admin', 'thuquy'].includes(currentUser.role)) return showToast('Chỉ thủ quỹ/admin được nhập dòng trả tạm ứng.', 'error');
   const item = {
     id: uid('refund'),
@@ -2346,9 +2509,8 @@ function addRefund() {
   if (!item.refundDate || !item.receiptNo || !item.patientName || !item.amount) return showToast('Nhập chưa đủ thông tin trả tạm ứng.', 'error');
   const refunds = getRefunds();
   refunds.push(item);
-  setRefunds(refunds);
+  if (!await setRefunds(refunds, 'Đã lưu dòng trả tạm ứng.')) return;
   ['refundReceiptNo', 'refundPatientName', 'refundMoney', 'refundNote'].forEach(id => $(id).value = '');
-  showToast('Đã lưu dòng trả tạm ứng.');
   buildCashbook();
 }
 
@@ -2364,7 +2526,7 @@ function buildCashbook() {
   const to = $('cashbookTo').value;
   if (!to) return showToast('Chọn ngày kết thúc báo cáo.', 'error');
 
-  const advances = getAdvances();
+  const advances = [...receiptRegistry().values()];
   const refunds = getRefunds();
   const lostCases = getLostCases().filter(c => ['confirmed', 'completed'].includes(c.status));
   const validReportStatuses = new Set(['finalized', 'submitted', 'confirmed', 'locked', 'completed']);
@@ -2488,7 +2650,7 @@ function buildTreasurerAdvanceIncomeReport() {
   const period = readTreasurerPeriod();
   if (!period) return;
   const unique = new Map();
-  getAdvances()
+  [...receiptRegistry().values()]
     .filter(row => rowInPrintPeriod(row.dateISO || parseDateToISO(row.date), period.from, period.to))
     .forEach(row => {
       const key = row.key || `${row.receiptNo || ''}|${row.dateISO || row.date || ''}|${row.patientName || ''}`;
@@ -3045,53 +3207,129 @@ function normalizeAdvanceReceiptForStorage(row, extra = {}) {
   return item;
 }
 
-function getAdvanceReceiptsAdminRows() {
-  if (currentUser?.role !== 'admin') return [];
-  const closedStatuses = closedReportStatusSet();
+function receiptRegistry(data = snapshot) {
   const map = new Map();
-  const reports = getReports();
-  const reportById = new Map(reports.map(r => [r.id, r]));
-
-  reports
-    .filter(report => closedStatuses.has(report.status))
-    .forEach(report => (report.advanceRows || []).forEach(row => {
+  const reports = data[APP.reports] || [];
+  const byId = new Map(reports.map(r => [r.id, r]));
+  for (const report of reports) {
+    for (const row of report.advanceRows || []) {
       const key = advanceKey(row);
-      if (!key) return;
-      map.set(key, normalizeAdvanceReceiptForStorage(row, {
-        key,
-        sourceReportId: report.id,
-        sourceReportCode: report.code || '',
-        sourceReportStatus: report.status || '',
-        ownerId: report.createdBy || '',
-        ownerName: report.createdByName || '',
-        sourceType: 'report'
-      }));
-    }));
-
-  getAdvances().forEach(row => {
+      map.set(key, { ...row, key, sourceReportId: report.id, sourceReportCode: report.code || '',
+        sourceReportStatus: report.status, ownerId: report.createdBy, ownerName: report.createdByName,
+        sourceType: 'report' });
+    }
+  }
+  for (const row of data[APP.advances] || []) {
     const key = advanceKey(row);
-    if (!key) return;
-    const report = row.sourceReportId ? reportById.get(row.sourceReportId) : null;
-    const isClosed = report ? closedStatuses.has(report.status) : true;
-    if (!isClosed) return;
-    const existing = map.get(key) || {};
-    map.set(key, normalizeAdvanceReceiptForStorage({ ...existing, ...row }, {
-      key,
-      sourceReportCode: row.sourceReportCode || existing.sourceReportCode || report?.code || (row.manualAdminEdit ? 'Admin nhập/sửa' : ''),
-      sourceReportStatus: row.sourceReportStatus || existing.sourceReportStatus || report?.status || (row.manualAdminEdit ? 'admin' : ''),
-      ownerId: row.ownerId || existing.ownerId || report?.createdBy || '',
-      ownerName: row.ownerName || existing.ownerName || report?.createdByName || '',
-      sourceType: row.sourceType || existing.sourceType || (row.manualAdminEdit ? 'admin' : 'saved')
-    }));
-  });
+    const fromReport = map.get(key);
+    const report = byId.get(row.sourceReportId);
+    map.set(key, { ...fromReport, ...row, key,
+      sourceReportCode: report?.code || fromReport?.sourceReportCode || row.sourceReportCode || '',
+      sourceReportStatus: report?.status || fromReport?.sourceReportStatus || row.sourceReportStatus || '',
+      orphan: !!row.sourceReportId && !fromReport && !row.manualAdminEdit,
+      sourceType: row.sourceType || (row.manualAdminEdit ? 'admin' : 'saved') });
+  }
+  return map;
+}
 
-  const q = normalizeText($('advanceReceiptSearch')?.value || '');
-  return Array.from(map.values())
-    .filter(row => !q || normalizeText([
-      row.receiptNo, row.date, row.patientName, row.age, row.gender, row.department,
-      row.amount, row.collector, row.sourceReportCode, row.ownerName
-    ].join(' ')).includes(q))
+function getAdvanceReceiptsAdminRows(query = $('advanceReceiptSearch')?.value || '') {
+  if (currentUser?.role !== 'admin') return [];
+  const q = normalizeText(query);
+  return [...receiptRegistry().values()]
+    .filter(row => receiptHistoryMatches(row, q) || normalizeText([row.sourceReportCode, row.ownerName].join(' ')).includes(q))
     .sort((a, b) => String(b.dateISO || '').localeCompare(String(a.dateISO || '')) || String(b.receiptNo || '').localeCompare(String(a.receiptNo || '')));
+}
+
+function legacyData() {
+  const data = {};
+  for (const key of FIREBASE_SYNC_KEYS) {
+    const raw = localStorage.getItem(key);
+    if (raw !== null) data[key] = JSON.parse(raw);
+  }
+  return data;
+}
+
+function compareLegacy(old, live) {
+  const current = receiptRegistry(live);
+  const amounts = new Map();
+  const conflicting = new Set();
+  function checkAmount(row) {
+    const key = advanceKey(row);
+    if (amounts.has(key) && amounts.get(key) !== Number(row.amount)) conflicting.add(key);
+    amounts.set(key, Number(row.amount));
+  }
+  for (const source of [old, live]) {
+    for (const row of source[APP.advances] || []) checkAmount(row);
+    for (const r of source[APP.reports] || []) for (const row of r.advanceRows || []) checkAmount(row);
+  }
+  const prior = receiptRegistry(old);
+  const archived = new Set();
+  for (const batch of Object.values(live._archiveV57 || {})) {
+    for (const key of receiptRegistry(batch.removed || {}).keys()) archived.add(key);
+  }
+  const knownNumbers = new Set([...current.values()].map(row => receiptNoKey(row.receiptNo)));
+  const oldNumbers = new Set();
+  const repeats = new Set();
+  for (const row of prior.values()) {
+    const no = receiptNoKey(row.receiptNo);
+    if (oldNumbers.has(no)) repeats.add(no);
+    oldNumbers.add(no);
+  }
+  const rows = [];
+  for (const [key, row] of prior) {
+    const match = current.get(key);
+    if (match && !conflicting.has(key)) continue;
+    const no = receiptNoKey(row.receiptNo);
+    const issue = conflicting.has(key) ? 'Khác số tiền' : archived.has(key) ? 'Đã lưu trữ' :
+      !no || !row.patientName || !(row.dateISO || row.date) || !(Number(row.amount) > 0) ? 'Thiếu thông tin' :
+      repeats.has(no) || knownNumbers.has(no) ? 'Trùng số phiếu' :
+      linkedReceipt(old, row) || linkedReceipt(live, row) ? 'Có nghiệp vụ liên quan' : '';
+    rows.push({ row, issue });
+  }
+  return rows;
+}
+
+async function reviewLegacy() {
+  if (currentUser?.role !== 'admin') return;
+  const summary = $('legacySummary');
+  const list = $('legacyRows');
+  const restore = $('btnRecoverReceipts');
+  list.innerHTML = '';
+  restore.hidden = true;
+  restore.onclick = null;
+  if (!connected || !await pullAllFromFirebase() || currentUser?.role !== 'admin') {
+    summary.textContent = 'Cần kết nối Firebase để đối chiếu.';
+    return;
+  }
+  try {
+    const old = legacyData();
+    const rows = compareLegacy(old, snapshot);
+    const count = receiptRegistry(old).size;
+    const orphans = [...receiptRegistry().values()].filter(row => row.orphan).length;
+    const stock = getAdvances();
+    const duplicates = stock.length - new Set(stock.map(advanceKey)).size;
+    summary.textContent = 'Máy cũ có ' + count + ' biên lai, ' + rows.length + ' dòng cần đối chiếu. ' +
+      'Trên Firebase có ' + orphans + ' biên lai thiếu báo cáo nguồn và ' + duplicates + ' dòng trùng khóa trong kho. Chỉ chọn phiếu đã kiểm tra với chứng từ gốc.';
+    list.innerHTML = rows.map(({ row, issue }, i) =>
+      '<label><input type="checkbox" value="' + i + '" ' + (issue ? 'disabled' : '') + '> ' +
+      escapeHtml([row.receiptNo, row.dateISO || row.date, row.patientName, formatMoney(row.amount), issue || 'Thiếu trên Firebase'].join(' · ')) + '</label>').join('');
+    restore.hidden = !rows.some(item => !item.issue);
+    restore.onclick = async () => {
+      if (currentUser?.role !== 'admin') return;
+      const selected = [...list.querySelectorAll('input:checked')].map(box => rows[Number(box.value)]);
+      if (!selected.length) return showToast('Hãy chọn phiếu cần bổ sung.', 'warn');
+      if (!confirm('Bổ sung ' + selected.length + ' biên lai vào kho chung? Chỉ tiếp tục sau khi đã đối chiếu và loại trừ dữ liệu thử nghiệm.')) return;
+      const allowed = new Set(compareLegacy(old, snapshot).filter(item => !item.issue).map(item => item.row.key));
+      const advances = getAdvances();
+      for (const { row } of selected) {
+        if (!allowed.has(row.key)) return showToast(conflictText, 'error');
+        advances.push({ ...row, recoveredV57: true, recoveredAt: nowISO(), recoveredBy: currentUser.id });
+      }
+      if (await saveBatch({ [APP.advances]: advances }, 'Đã bổ sung biên lai vào kho chung.')) await reviewLegacy();
+    };
+  } catch {
+    summary.textContent = 'Không đọc được bản cũ. Giữ nguyên dữ liệu trình duyệt để kiểm tra.';
+  }
 }
 
 function clearAdvanceReceiptAdminForm() {
@@ -3113,7 +3351,9 @@ function renderAdvanceReceiptsAdminList() {
   const rows = getAdvanceReceiptsAdminRows();
   renderTable('advanceReceiptsAdminTable', ['Số phiếu thu', 'Ngày thu', 'Họ tên bệnh nhân', 'Tuổi', 'Giới tính', 'Khoa/phòng', 'Số tiền', 'Người thu', 'Nguồn', 'Tình trạng', 'Thao tác'], rows, row => {
     const closed = closedIds.has(row.key) || closedIds.has(row.id);
-    const statusText = closed ? 'Đã kết thúc' : 'Còn hiệu lực';
+    const statusText = closed ? 'Đã kết thúc' : row.orphan ? 'Thiếu báo cáo nguồn' :
+      row.recoveredV57 ? 'Đã bổ sung từ máy cũ' : row.sourceReportStatus === 'rejected' ? 'Báo cáo bị trả lại' :
+      row.sourceReportStatus === 'draft' ? 'Báo cáo nháp' : 'Còn hiệu lực';
     return `
       <tr>
         <td>${escapeHtml(row.receiptNo)}</td>
@@ -3131,7 +3371,7 @@ function renderAdvanceReceiptsAdminList() {
           <button class="btn small danger" onclick="deleteAdvanceReceiptAdmin(${escapeHtml(JSON.stringify(row.key))})">Xóa</button>
         </div></td>
       </tr>`;
-  }, 'Chưa có biên lai tạm ứng đã chốt.');
+  }, 'Không có biên lai phù hợp.');
   const total = rows.reduce((sum, row) => sum + Number(row.amount || 0), 0);
   setTableFooter('advanceReceiptsAdminTable', `<tr><th colspan="6" style="text-align:right">Tổng cộng</th><th class="money">${formatMoney(total)}</th><th colspan="4">${rows.length} biên lai</th></tr>`);
 }
@@ -3140,6 +3380,7 @@ function editAdvanceReceiptAdmin(key) {
   if (currentUser?.role !== 'admin') return showToast('Chỉ admin được sửa biên lai tạm ứng.', 'error');
   const item = getAdvanceReceiptsAdminRows().find(row => row.key === key || row.id === key);
   if (!item) return showToast('Không tìm thấy biên lai tạm ứng.', 'error');
+  receiptBase = copy(item);
   $('advanceReceiptOriginalKey').value = item.key;
   $('advanceReceiptNo').value = item.receiptNo || '';
   $('advanceReceiptDate').value = item.dateISO || parseDateToISO(item.date) || todayISO();
@@ -3152,7 +3393,7 @@ function editAdvanceReceiptAdmin(key) {
   document.getElementById('tabAdvanceReceipts')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
-function saveAdvanceReceiptAdmin() {
+async function saveAdvanceReceiptAdmin() {
   if (currentUser?.role !== 'admin') return showToast('Chỉ admin được thêm/sửa biên lai tạm ứng.', 'error');
   const originalKey = $('advanceReceiptOriginalKey')?.value || '';
   const row = buildAdvanceReceiptRowFromForm();
@@ -3162,12 +3403,15 @@ function saveAdvanceReceiptAdmin() {
   const newKey = advanceKey(row);
   if (!newKey) return showToast('Không tạo được khóa biên lai. Kiểm tra số phiếu, họ tên, ngày thu.', 'error');
 
-  const existingRows = getAdvanceReceiptsAdminRows();
+  const existingRows = getAdvanceReceiptsAdminRows('');
+  if (originalKey && !same(receiptBase, existingRows.find(r => r.key === originalKey))) return showToast(conflictText, 'error');
+  if (originalKey && protectedReceipt(originalKey)) return showToast('Biên lai thuộc báo cáo đã gửi hoặc đã khóa.', 'error');
+  if (originalKey && linkedReceipt(snapshot, receiptBase)) return showToast('Biên lai đã có giao dịch liên quan, không thể sửa.', 'error');
   if (newKey !== originalKey && existingRows.some(item => item.key === newKey)) {
     return showToast('Biên lai này đã tồn tại trên hệ thống.', 'error');
   }
 
-  const normalized = normalizeAdvanceReceiptForStorage(row, {
+  const normalized = normalizeAdvanceReceiptForStorage(originalKey ? { ...receiptBase, ...row } : row, {
     key: newKey,
     manualAdminEdit: true,
     sourceReportCode: originalKey ? 'Admin cập nhật' : 'Admin thêm',
@@ -3178,12 +3422,9 @@ function saveAdvanceReceiptAdmin() {
   });
 
   const advances = getAdvances();
-  const oldIndex = originalKey ? advances.findIndex(item => (item.key || advanceKey(item)) === originalKey) : -1;
-  const newIndex = advances.findIndex(item => (item.key || advanceKey(item)) === newKey);
+  const oldIndex = originalKey ? advances.findIndex(item => advanceKey(item) === originalKey) : -1;
   if (oldIndex >= 0) advances.splice(oldIndex, 1);
-  if (newIndex >= 0 && newIndex !== oldIndex) advances.splice(newIndex, 1);
   advances.push(normalized);
-  setAdvances(advances);
 
   // Đồng bộ lại các báo cáo có chứa biên lai này để các báo cáo/in/thu hồi dùng cùng thông tin đã cập nhật.
   const reports = getReports().map(report => {
@@ -3198,7 +3439,7 @@ function saveAdvanceReceiptAdmin() {
     });
     return changed ? recalcReportMoneyFields({ ...report, advanceRows }) : report;
   });
-  setReports(reports);
+  if (!await saveBatch({ [APP.advances]: advances, [APP.reports]: reports }, originalKey ? 'Đã cập nhật biên lai tạm ứng.' : 'Đã thêm biên lai tạm ứng.')) return;
 
   if ((currentReport.advanceRows || []).some(item => [originalKey, newKey].includes(advanceKey(item)))) {
     currentReport.advanceRows = currentReport.advanceRows.map(item => [originalKey, newKey].includes(advanceKey(item)) ? { ...item, ...normalized, id: item.id || normalized.id } : item);
@@ -3210,24 +3451,31 @@ function saveAdvanceReceiptAdmin() {
   renderAdvanceReceiptsAdminList();
   renderMyReports();
   renderTreasurerReports();
-  showToast(originalKey ? 'Đã cập nhật biên lai tạm ứng.' : 'Đã thêm biên lai tạm ứng.');
 }
 
-function deleteAdvanceReceiptAdmin(key) {
+function protectedReceipt(key) {
+  return (snapshot[APP.reports] || []).some(r =>
+    ['submitted', 'confirmed', 'locked'].includes(r.status) &&
+    (r.advanceRows || []).some(row => advanceKey(row) === key));
+}
+
+async function deleteAdvanceReceiptAdmin(key) {
   if (currentUser?.role !== 'admin') return showToast('Chỉ admin được xóa biên lai tạm ứng.', 'error');
   const item = getAdvanceReceiptsAdminRows().find(row => row.key === key || row.id === key);
   if (!item) return showToast('Không tìm thấy biên lai tạm ứng.', 'error');
+  if (protectedReceipt(item.key)) return showToast('Biên lai thuộc báo cáo đã gửi hoặc đã khóa.', 'error');
+  if (linkedReceipt(snapshot, item)) return showToast('Biên lai đã có giao dịch liên quan, không thể xóa.', 'error');
   const ok = confirm(`Xóa biên lai ${item.receiptNo} - ${item.patientName}?\nThao tác này cũng xóa dòng tương ứng trong báo cáo nguồn nếu có.`);
   if (!ok) return;
 
-  setAdvances(getAdvances().filter(row => (row.key || advanceKey(row)) !== key));
+  const advances = getAdvances().filter(row => advanceKey(row) !== key);
 
   const reports = getReports().map(report => {
     const oldLen = (report.advanceRows || []).length;
     const advanceRows = (report.advanceRows || []).filter(row => advanceKey(row) !== key);
     return advanceRows.length !== oldLen ? recalcReportMoneyFields({ ...report, advanceRows }) : report;
   });
-  setReports(reports);
+  if (!await saveBatch({ [APP.advances]: advances, [APP.reports]: reports }, 'Đã xóa biên lai tạm ứng.')) return;
 
   if ((currentReport.advanceRows || []).some(row => advanceKey(row) === key)) {
     currentReport.advanceRows = currentReport.advanceRows.filter(row => advanceKey(row) !== key);
@@ -3239,7 +3487,6 @@ function deleteAdvanceReceiptAdmin(key) {
   renderAdvanceReceiptsAdminList();
   renderMyReports();
   renderTreasurerReports();
-  showToast('Đã xóa biên lai tạm ứng.');
 }
 
 window.editAdvanceReceiptAdmin = editAdvanceReceiptAdmin;
@@ -3271,6 +3518,7 @@ function clearUserForm() {
 function editUser(id) {
   const u = getUsers().find(x => x.id === id);
   if (!u) return;
+  userBase = copy(u);
   $('userId').value = u.id;
   $('userUsername').value = u.username;
   $('userUsername').disabled = true;
@@ -3282,7 +3530,7 @@ function editUser(id) {
   $('userMustChange').value = String(!!u.mustChangePassword);
 }
 
-function saveUser() {
+async function saveUser() {
   if (currentUser.role !== 'admin') return showToast('Chỉ admin được quản lý tài khoản.', 'error');
   const users = getUsers();
   const id = $('userId').value;
@@ -3296,7 +3544,7 @@ function saveUser() {
 
   if (id) {
     const u = users.find(x => x.id === id);
-    if (!u) return;
+    if (!u || !same(u, userBase)) return showToast(conflictText, 'error');
     u.fullName = fullName;
     u.role = role;
     u.hisCollectorName = $('userHisName').value.trim();
@@ -3325,13 +3573,12 @@ function saveUser() {
     });
   }
 
-  setUsers(users);
+  if (!await setUsers(users, 'Đã lưu tài khoản.')) return;
   renderUsers();
   clearUserForm();
-  showToast('Đã lưu tài khoản.');
 }
 
-function resetUserPassword(id) {
+async function resetUserPassword(id) {
   const newPw = prompt('Nhập mật khẩu tạm mới, tối thiểu 6 ký tự:');
   if (!newPw) return;
   if (newPw.length < 6) return showToast('Mật khẩu tạm tối thiểu 6 ký tự.', 'error');
@@ -3341,95 +3588,28 @@ function resetUserPassword(id) {
   u.passwordHash = hashPassword(newPw);
   u.mustChangePassword = true;
   u.updatedAt = nowISO();
-  setUsers(users);
+  if (!await setUsers(users, 'Đã reset mật khẩu. Người dùng sẽ bị bắt đổi mật khẩu khi đăng nhập.')) return;
   renderUsers();
-  showToast('Đã reset mật khẩu. Người dùng sẽ bị bắt đổi mật khẩu khi đăng nhập.');
 }
 
 window.editUser = editUser;
 window.resetUserPassword = resetUserPassword;
 
 function renderSettings() {
+  settingsBase = snapshot[APP.settings];
   const settings = loadJson(APP.settings, {});
   $('settingUnitName').value = settings.unitName || 'Trung tâm Y tế khu vực Hàm Thuận Bắc';
 }
 
-function saveSettings() {
-  saveJson(APP.settings, { unitName: $('settingUnitName').value.trim() || 'Trung tâm Y tế khu vực Hàm Thuận Bắc' });
+async function saveSettings() {
+  if (!same(settingsBase, snapshot[APP.settings])) {
+    renderSettings();
+    return showToast('Cấu hình đã thay đổi trên máy khác. Đã tải cấu hình mới để đối chiếu.', 'warn');
+  }
+  if (!await saveBatch({ [APP.settings]: { unitName: $('settingUnitName').value.trim() || 'Trung tâm Y tế khu vực Hàm Thuận Bắc' } }, 'Đã lưu cấu hình.')) return;
+  settingsBase = snapshot[APP.settings];
   $('unitNameText').textContent = $('settingUnitName').value.trim() || 'Trung tâm Y tế khu vực Hàm Thuận Bắc';
-  showToast('Đã lưu cấu hình.');
 }
-
-async function clearTestData() {
-  if (!confirm('Xóa toàn bộ dữ liệu báo cáo/hồ sơ test? Tài khoản và cấu hình vẫn giữ lại.')) return;
-
-  const btn = $('btnClearTestData');
-  const oldText = btn ? btn.textContent : '';
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = 'Đang xóa...';
-  }
-
-  const clearAt = Date.now();
-
-  try {
-    // Khóa đồng bộ tạm thời trong lúc xóa để tránh render/reset đẩy dữ liệu cũ ngược lên Firebase.
-    const oldSyncState = firebaseSyncDisabled;
-    firebaseSyncDisabled = true;
-
-    // Xóa sạch dữ liệu nghiệp vụ trên máy hiện tại.
-    clearLocalBusinessData();
-    localStorage.setItem(FIREBASE_CLEAR_MARKER_KEY, String(clearAt));
-
-    // Ghi đè toàn bộ nhánh app trên Firebase bằng dữ liệu lõi.
-    // Cách set() này dứt điểm hơn update(null), tránh các nhánh phiếu thu cũ còn sót và tự hồi sinh khi reload.
-    firebaseSyncDisabled = oldSyncState;
-    if (firebaseAvailable()) {
-      const payload = getCorePayloadForFirebase({
-        _lastClearTestDataAt: clearAt,
-        [FIREBASE_BUSINESS_MARKER_KEY]: 0,
-        _lastClearBy: currentUser?.fullName || currentUser?.username || '',
-        _appVersion: APP_VERSION
-      });
-      await firebaseRef().set(payload);
-      // Dọn thêm các nhánh nghiệp vụ theo multi-path để xử lý trường hợp Firebase/Vercel dùng lại dữ liệu cũ.
-      const cleanupUpdates = {};
-      FIREBASE_TEST_KEYS.forEach(key => cleanupUpdates[key] = null);
-      cleanupUpdates[FIREBASE_BUSINESS_MARKER_KEY] = 0;
-      cleanupUpdates._lastClearTestDataAt = clearAt;
-      await firebaseRef().update(cleanupUpdates);
-    }
-
-    // Đọc lại từ Firebase để ép localStorage đồng bộ với trạng thái vừa xóa.
-    await pullAllFromFirebase();
-
-    resetReport(true);
-    selectedReceipt = null;
-    currentLostCaseId = null;
-    lostImagesBase64 = [];
-    cashbookRows = [];
-    treasurerAdvanceIncomeRows = [];
-    treasurerRefundExpenseRows = [];
-    recoveredReceiptRows = [];
-    problemReceiptRows = [];
-    receiptHistorySelected = new Set();
-    lostReceiptHistorySelected = new Set();
-    if ($('lostImages')) $('lostImages').value = '';
-    renderSelectedReceipt();
-    renderLostImagePreview();
-    refreshAll();
-    showToast('Đã xóa dữ liệu test trên hệ thống.');
-  } catch (err) {
-    console.error('Lỗi xóa dữ liệu test:', err);
-    showToast('Không xóa được dữ liệu test trên Firebase. Kiểm tra Rules/kết nối mạng.', 'error');
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = oldText || 'Xóa dữ liệu test';
-    }
-  }
-}
-
 
 function calcReportRemain(report) {
   return Number(report.sumAdvance || 0)
@@ -4162,6 +4342,18 @@ function closePasswordModal() {
 }
 
 function bindEvents() {
+  if (typeof bindBackup === 'function') {
+    resetBackup = bindBackup({
+      databaseURL: typeof firebaseConfig === 'undefined' ? '' : firebaseConfig.databaseURL,
+      root: FIREBASE_ROOT,
+      keys: APP,
+      authorize: () => currentUser?.role === 'admin' && readSession()?.role === 'admin',
+      pending: () => saving || !connected,
+      local: legacyData
+    });
+  } else {
+    $('backupResult').textContent = 'Thiếu tệp backup.js. Hãy kiểm tra bản cập nhật.';
+  }
   $('btnLogin').addEventListener('click', login);
   $('loginPassword').addEventListener('keydown', e => { if (e.key === 'Enter') login(); });
   $('btnBackLogin').addEventListener('click', showLogin);
@@ -4196,9 +4388,9 @@ function bindEvents() {
   $('btnFinalizeReport').addEventListener('click', finalizeCurrentReport);
   $('btnPreviewReport').addEventListener('click', previewCurrentReport);
   if ($('btnPrintCurrentRecovered')) $('btnPrintCurrentRecovered').addEventListener('click', printCurrentRecoveredReport);
-  $('btnSubmitReport').addEventListener('click', () => { if (saveCurrentReport('submitted')) { reportInputEnabled = false; applyRoleControls(); } });
+  $('btnSubmitReport').addEventListener('click', async () => { if (await saveCurrentReport('submitted')) { reportInputEnabled = false; applyRoleControls(); } });
 
-  $('btnReloadReports').addEventListener('click', renderMyReports);
+  $('btnReloadReports').addEventListener('click', pullAllFromFirebase);
   $('advanceSearch').addEventListener('input', renderReportTables);
   $('invoiceSearch').addEventListener('input', renderReportTables);
   ['refundAmount', 'lostReceiptAmount', 'cashFloat'].forEach(id => $(id).addEventListener('input', updateReportTotals));
@@ -4219,17 +4411,29 @@ function bindEvents() {
   $('btnSearchReceipt').addEventListener('click', searchReceipts);
   $('lostSearchInput').addEventListener('keydown', e => { if (e.key === 'Enter') searchReceipts(); });
   $('lostImages').addEventListener('change', async () => {
-    const imgs = await readLostImages();
-    if (imgs.length) lostImagesBase64 = lostImagesBase64.concat(imgs);
-    $('lostImages').value = '';
-    renderLostImagePreview();
+    const input = $('lostImages');
+    const target = lostImagesBase64;
+    readingLostImages = true;
+    input.disabled = true;
+    try {
+      const imgs = await readLostImages();
+      if (target !== lostImagesBase64) return;
+      lostImagesBase64 = target.concat(imgs);
+      renderLostImagePreview();
+    } catch {
+      showToast('Không đọc được ảnh hồ sơ. Hãy chọn lại ảnh.', 'error');
+    } finally {
+      input.value = '';
+      input.disabled = false;
+      readingLostImages = false;
+    }
   });
   $('btnSaveLostCase').addEventListener('click', () => saveLostCase('completed'));
   $('btnPrintLostCase').addEventListener('click', printCurrentLostCase);
-  $('btnReloadLostCases').addEventListener('click', renderLostCases);
+  $('btnReloadLostCases').addEventListener('click', pullAllFromFirebase);
 
-  $('btnReloadTreasurerReports').addEventListener('click', renderTreasurerReports);
-  $('btnReloadTreasurerLost').addEventListener('click', renderTreasurerLostCases);
+  $('btnReloadTreasurerReports').addEventListener('click', pullAllFromFirebase);
+  $('btnReloadTreasurerLost').addEventListener('click', pullAllFromFirebase);
   $('btnAddRefund').addEventListener('click', addRefund);
   $('btnBuildCashbook').addEventListener('click', buildCashbook);
   if ($('btnBuildTreasurerAdvanceIncome')) $('btnBuildTreasurerAdvanceIncome').addEventListener('click', buildTreasurerAdvanceIncomeReport);
@@ -4250,14 +4454,14 @@ function bindEvents() {
 
   if ($('btnAdvanceReceiptNew')) $('btnAdvanceReceiptNew').addEventListener('click', clearAdvanceReceiptAdminForm);
   if ($('btnAdvanceReceiptSave')) $('btnAdvanceReceiptSave').addEventListener('click', saveAdvanceReceiptAdmin);
-  if ($('btnReloadAdvanceReceipts')) $('btnReloadAdvanceReceipts').addEventListener('click', renderAdvanceReceiptsAdminList);
+  $('btnReloadAdvanceReceipts').addEventListener('click', pullAllFromFirebase);
   if ($('advanceReceiptSearch')) $('advanceReceiptSearch').addEventListener('input', renderAdvanceReceiptsAdminList);
 
   $('btnUserNew').addEventListener('click', clearUserForm);
   $('btnUserSave').addEventListener('click', saveUser);
-  $('btnReloadUsers').addEventListener('click', renderUsers);
+  $('btnReloadUsers').addEventListener('click', pullAllFromFirebase);
   $('btnSaveSettings').addEventListener('click', saveSettings);
-  $('btnClearTestData').addEventListener('click', clearTestData);
+  $('btnReviewLegacy').addEventListener('click', reviewLegacy);
 
   $$('.money-input').forEach(input => {
     input.addEventListener('blur', () => {
@@ -4269,14 +4473,26 @@ function bindEvents() {
 }
 
 async function boot() {
+  $('retrySync').addEventListener('click', () => { window.firebaseDb?.goOnline(); pullAllFromFirebase(); });
+  const loginButton = $('btnLogin');
+  loginButton.disabled = true;
+  loginButton.textContent = 'Đang tải dữ liệu…';
+  const slowLoad = setTimeout(() => {
+    loginButton.textContent = 'Đang chờ Firebase, hãy kiểm tra kết nối…';
+  }, 8000);
+  const ready = await pullAllFromFirebase();
+  clearTimeout(slowLoad);
+  if (!ready) {
+    $('retrySync').hidden = true;
+    loginButton.textContent = 'Không đọc được Firebase. Bấm để thử lại';
+    loginButton.disabled = false;
+    loginButton.onclick = () => window.location.reload();
+    return;
+  }
+  startSync();
+  loginButton.disabled = false;
+  loginButton.textContent = 'Đăng nhập';
   bindEvents();
-
-  // Firebase là nguồn dữ liệu chính. Khi Firebase trống hoặc vừa xóa dữ liệu test,
-  // chỉ seed tài khoản/cấu hình, không tự đẩy lại báo cáo/phiếu thu cũ từ localStorage.
-  await pullAllFromFirebase();
-  ensureDefaultData();
-  if (firebaseAvailable()) pushCoreDataToFirebase();
-
   currentUser = readSession();
   if (currentUser) showApp(); else showLogin();
 }
